@@ -257,10 +257,15 @@ mod tests {
         assert_eq!(read(Some(false), 120.0), Some((false, 100.0)));
     }
 
+    // On an Intel Mac the two clocks since boot sit about a second apart, so only how far each moves is compared.
     #[test]
-    fn the_clocks_read_and_the_awake_one_never_runs_ahead() {
+    fn the_clocks_read_and_move_together_while_awake() {
+        let (awake0, total0) = clocks().unwrap();
+        thread::sleep(Duration::from_millis(300));
         let (awake, total) = clocks().unwrap();
-        assert!(awake > 0.0 && total + 1.0 >= awake, "{awake} {total}");
+        assert!(awake0 > 0.0 && awake > awake0 && total > total0, "{awake0} {total0} {awake} {total}");
+        let slept = (total - total0) - (awake - awake0);
+        assert!(slept.abs() < 0.1, "{slept}");
     }
 
     #[cfg(target_arch = "x86_64")]
