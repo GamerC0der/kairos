@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod api;
+mod blocked;
 mod browser;
 mod classify;
 mod diag;
@@ -107,6 +108,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     let browser = Arc::new(BrowserState::default());
     let excluded = Arc::new(Excluded::new(dir.clone()));
     let (tx, rx) = mpsc::channel::<Msg>();
+    blocked::init(tx.clone());
     #[cfg(unix)]
     {
         ingest::listen(paths::socket_path(), tx.clone())?;

@@ -4,7 +4,7 @@ use kairos_core::credit::{
     total_credit_secs,
     unattributed_ai_secs, Credit, CreditClass, Rule, V6Params, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
-use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Kind, GENESIS};
+use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, GENESIS};
 use kairos_core::project::{normalize_remote, origin_url};
 use kairos_core::{human_credits, last_turn, prompt_stats, total_secs, Turn};
 use serde_json::json;
@@ -57,6 +57,7 @@ fn an_open_turn_runs_to_the_last_event_the_device_did_not_write_about_itself() {
     events.push(ev(300.0, None, Kind::Slept { secs: 100.0 }));
     events.push(ev(400.0, None, Kind::Screen { locked: true }));
     events.push(ev(500.0, None, Kind::Machine { vm: Some("none".into()), remote: None }));
+    events.push(ev(600.0, None, Kind::Blocked { folder: Guarded::Documents, blocked: true }));
     assert_eq!(total_secs(&agent_runtime(&events)), 55.0);
 }
 

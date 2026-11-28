@@ -98,6 +98,20 @@ pub enum Permissions {
     Unknown,
 }
 
+/// A folder macOS guards with its own permission question. Only these names leave the computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Guarded {
+    Documents,
+    Desktop,
+    Downloads,
+    Icloud,
+    /// An external or network drive.
+    Volumes,
+    #[serde(other)]
+    Unknown,
+}
+
 /// What the agent was waiting on when it asked the person something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -311,6 +325,11 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote: Option<bool>,
     },
+    /// macOS keeps kairosd out of a folder a project is in (the person said no or hasn't answered yet), or let it back in.
+    Blocked {
+        folder: Guarded,
+        blocked: bool,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -359,6 +378,7 @@ impl Kind {
             Kind::Machine { .. } => "machine",
             Kind::Uploads { .. } => "uploads",
             Kind::Reader { .. } => "reader",
+            Kind::Blocked { .. } => "blocked",
             Kind::Unknown => "unknown",
         }
     }

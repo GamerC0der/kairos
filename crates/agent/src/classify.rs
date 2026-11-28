@@ -281,6 +281,7 @@ struct Guard<'a> {
 
 impl Guard<'_> {
     fn project(&self, path: &Path) -> Option<Project> {
+        crate::blocked::note(path);
         if self.ex.covers(path) {
             self.hit.set(true);
             return None;

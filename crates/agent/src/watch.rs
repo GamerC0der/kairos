@@ -23,6 +23,10 @@ const QUIET: Duration = Duration::from_secs(2);
 const MAX_WAIT: Duration = Duration::from_secs(30);
 const MAX_DIRS: usize = 8192;
 const JUST_WRITTEN: Duration = Duration::from_secs(10);
+/// A project macOS kept kairosd out of is walked again this often while it's in use, so it's watched once the person
+/// lets kairosd in.
+const REFUSED_RETRY: Duration = Duration::from_secs(60);
+const EPERM: i32 = 1;
 
 pub enum Watch {
     Root(PathBuf, String),
@@ -54,25 +58,37 @@ struct State {
     roots: Vec<(PathBuf, String)>,
     dirs: HashSet<PathBuf>,
     warned: bool,
+    refused: HashMap<PathBuf, Instant>,
 }
 
 impl State {
-    fn add_tree(&mut self, top: &Path, ex: &Exclusions) {
+    /// False when macOS refused to let kairosd into some of it.
+    fn add_tree(&mut self, top: &Path, ex: &Exclusions) -> bool {
         let walk = WalkDir::new(top)
             .into_iter()
             .filter_entry(|e| e.depth() == 0 || !(IGNORED_DIRS.iter().any(|d| e.file_name() == *d) || ex.covers(e.path())));
-        for entry in walk.flatten().filter(|e| e.file_type().is_dir()) {
+        let mut refused = false;
+        for entry in walk {
+            let entry = match entry {
+                Ok(e) if e.file_type().is_dir() => e,
+                Ok(_) => continue,
+                Err(e) => {
+                    refused |= e.io_error().and_then(std::io::Error::raw_os_error) == Some(EPERM);
+                    continue;
+                }
+            };
             if self.dirs.len() >= MAX_DIRS {
                 if !self.warned {
                     diag!("kairosd: warning: watch limit reached, some project folders are not watched");
                     self.warned = true;
                 }
-                return;
+                return !refused;
             }
             if self.dirs.insert(entry.path().to_path_buf()) {
                 let _ = self.watcher.watch(entry.path(), RecursiveMode::NonRecursive);
             }
         }
+        !refused
     }
 
     fn forget(&mut self, ex: &Exclusions) -> Vec<String> {
@@ -81,6 +97,7 @@ impl State {
             self.dirs.remove(&dir);
             let _ = self.watcher.unwatch(&dir);
         }
+        self.refused.retain(|root, _| !ex.covers(root));
         let mut ids = Vec::new();
         self.roots.retain(|(root, id)| {
             let keep = !ex.covers(root);
@@ -98,12 +115,18 @@ impl State {
             let _ = out.send(Msg::Event(Event::new(now(), Some(id.clone()), Kind::ProjectAlias { from })));
         }
         let _ = git.send(git::Cmd::Root(root.clone(), id.clone()));
-        match self.roots.iter_mut().find(|(r, _)| *r == root) {
-            Some((_, known)) => *known = id,
-            None => {
-                self.add_tree(&root, ex);
-                self.roots.push((root, id));
+        crate::blocked::note(&root);
+        let known = self.roots.iter().position(|(r, _)| *r == root);
+        let walk = known.is_none() || self.refused.get(&root).is_some_and(|at| at.elapsed() >= REFUSED_RETRY);
+        if walk {
+            self.refused.remove(&root);
+            if !self.add_tree(&root, ex) {
+                self.refused.insert(root.clone(), Instant::now());
             }
+        }
+        match known {
+            Some(i) => self.roots[i].1 = id,
+            None => self.roots.push((root, id)),
         }
     }
 
@@ -422,7 +445,7 @@ pub fn spawn(
             diag!("kairosd: warning: file watcher unavailable, emitting no file_save events");
             return;
         };
-        let mut st = State { watcher, roots: Vec::new(), dirs: HashSet::new(), warned: false };
+        let mut st = State { watcher, roots: Vec::new(), dirs: HashSet::new(), warned: false, refused: HashMap::new() };
         let mut ex = excluded.current();
         let mut ids = ProjectIds::load(&own_dir);
         ids.forget(&ex);

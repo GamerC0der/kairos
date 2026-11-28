@@ -730,7 +730,7 @@ fn facts_about_projects_and_commits_do_not_change_credit() {
             let (lo, hi) = (ev.iter().map(|e| e.ts).fold(f64::INFINITY, f64::min), ev.iter().map(|e| e.ts).fold(f64::NEG_INFINITY, f64::max));
             for _ in 0..rng.below(20) + 1 {
                 let ts = rng.range(lo, hi);
-                let kind = match rng.below(8) {
+                let kind = match rng.below(9) {
                     0 => K::Start { version: "1".into(), os: "linux".into() },
                     1 => K::Backends { focus: "a".into(), idle: "b".into() },
                     2 => K::Commit { sha: "abcdef1".into(), files: 1, added: 1, removed: 1, authored: None, committed: None, via: Some(Via::Commit), changes: vec![], replaces: None, not_before: None },
@@ -738,13 +738,14 @@ fn facts_about_projects_and_commits_do_not_change_credit() {
                     4 => K::AgentCommit { session: "s1".into(), sha: None },
                     5 => K::ProjectAlias { from: "x/y".into() },
                     6 => K::Unknown,
+                    7 => K::Blocked { folder: kairos_core::event::Guarded::Documents, blocked: rng.chance(0.5) },
                     _ => K::Heartbeat { at: ts, editor: None, language: None, category: None, path: None, write: rng.chance(0.5), ai_lines: Some(3), human_lines: None },
                 };
                 let at = rng.below(more.len() + 1);
                 more.insert(at, Event::new(ts, Some("ada/site".into()), kind));
             }
             if base != run(&more)? {
-                return Err("adding commit, diff, rename, start, backends, unknown or non-human heartbeat events changed the credit".into());
+                return Err("adding commit, diff, rename, start, backends, blocked, unknown or non-human heartbeat events changed the credit".into());
             }
             Ok(())
         });

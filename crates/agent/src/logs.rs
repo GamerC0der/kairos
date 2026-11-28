@@ -36,6 +36,7 @@ fn save(path: &PathBuf, text: &str) {
 }
 
 pub(crate) fn cached_project(cache: &mut Lookups, cwd: &PathBuf) -> Option<Project> {
+    crate::blocked::note(cwd);
     if let Some((_, p)) = cache.get(cwd).filter(|(at, _)| at.elapsed() < PROJECT_TTL) {
         return p.clone();
     }

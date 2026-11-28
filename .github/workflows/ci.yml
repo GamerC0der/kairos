@@ -52,12 +52,16 @@ jobs:
         run: cargo test --locked -p kairos-core --features client -- --ignored --exact wakatime_cli::tests::the_official_wakatime_cli_replaces_an_older_one_kairos_got --nocapture
       - name: package
         shell: bash
+        env:
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
         run: |
           set -eu
           ext=""
           if [ "$RUNNER_OS" = Windows ]; then ext=".exe"; fi
           mkdir -p "dist/${{ matrix.target }}"
           cp "target/release/kairos$ext" "target/release/kairosd$ext" "dist/${{ matrix.target }}/"
+          if [ "$RUNNER_OS" = macOS ]; then sh packaging/macos-sign.sh "dist/${{ matrix.target }}"; fi
           version=$("target/release/kairosd$ext" --version | tr -d '\r' | cut -d ' ' -f 2)
           KAIROS_SIGNING_KEY=$(openssl rand -base64 32)
           export KAIROS_SIGNING_KEY

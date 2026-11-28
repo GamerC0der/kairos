@@ -58,6 +58,30 @@ jobs:
           grep -q '"cgwindowlist"' "$KAIROS_DIR"/events-*.jsonl
           grep -q '"cgeventsource"' "$KAIROS_DIR"/events-*.jsonl
           grep '"terminal"' "$KAIROS_DIR"/events-*.jsonl | grep -q 'kairos-e2e-proj'
+      - name: kairosd says when macOS keeps it out of a project's folder
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          set -eu
+          export KAIROS_DIR="$RUNNER_TEMP/kairos-blocked" CLAUDE_CONFIG_DIR="$RUNNER_TEMP/claude-blocked"
+          proj="$HOME/Documents/kairos-blocked-proj"
+          mkdir -p "$proj/.git" "$CLAUDE_CONFIG_DIR/projects/blocked"
+          if pgrep -x Terminal > /dev/null; then osascript -e 'tell application "Terminal" to quit' || pkill -x Terminal; sleep 2; fi
+          # Reads a sandbox refuses fail with "Operation not permitted", as they do once the person tells macOS no.
+          sandbox-exec -p "(version 1)(allow default)(deny file-read* (subpath \"$HOME/Documents\"))" target/debug/kairosd 2> "$RUNNER_TEMP/kairosd-blocked.err" &
+          pid=$!
+          sleep 3
+          open -a TextEdit
+          sleep 3
+          open -a Terminal "$proj"
+          # A Claude Code session started in the project reaches the same check without depending on focus.
+          printf '{"type":"user","sessionId":"b1","cwd":"%s","version":"2.1.330","timestamp":"%s","message":{"role":"user","content":"please fix the failing parser test now"}}\n' \
+            "$proj" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$CLAUDE_CONFIG_DIR/projects/blocked/b1.jsonl"
+          sleep 15
+          kill "$pid"
+          cat "$RUNNER_TEMP/kairosd-blocked.err"
+          grep -v '"present"' "$KAIROS_DIR"/events-*.jsonl
+          grep '"kind":"blocked"' "$KAIROS_DIR"/events-*.jsonl | grep '"folder":"documents"' | grep -q '"blocked":true'
       - name: core and cli tests
         if: ${{ !cancelled() }}
         timeout-minutes: 8
