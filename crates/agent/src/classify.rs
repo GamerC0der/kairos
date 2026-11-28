@@ -37,7 +37,7 @@ const AGENT_APPS: &[&str] = &[
     // On a Mac the Antigravity IDE's program is `Electron`, so only its bundle id `com.google.antigravity-ide` names it.
     "com.google.antigravity",
 ];
-const AGENT_CLIS: &[&str] = &["claude", "codex", "opencode", "agy", "gemini", "qwen", "kilo", "copilot", "pi", "hermes", "amp"];
+const AGENT_CLIS: &[&str] = &["claude", "codex", "opencode", "agy", "gemini", "qwen", "kilo", "copilot", "pi", "hermes", "amp", "freebuff"];
 const EDITORS: &[&str] = &[
     "code", "code-oss", "vscode", "codium", "vscodium", "cursor", "windsurf", "zed", "zeditor",
     "zed-editor", "dev.zed.zed", "nvim", "neovide", "vim", "gvim", "nano", "helix", "hx", "emacs",
@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn every_agent_cli_with_a_reader_counts() {
-        for cli in ["claude", "codex.exe", "opencode", "agy", "agy.exe", "gemini", "qwen", "kilo", "copilot", "pi", "pi.exe", "hermes.exe", "amp", "amp.exe"] {
+        for cli in ["claude", "codex.exe", "opencode", "agy", "agy.exe", "gemini", "qwen", "kilo", "copilot", "pi", "pi.exe", "hermes.exe", "amp", "amp.exe", "freebuff", "freebuff.exe"] {
             let f = Fake::new(&[(10, 1, "kitty"), (12, 10, "bash"), (13, 12, cli)]);
             assert_eq!(class_of(&f, 10, ""), Class::AgentTerminal, "{cli}");
         }

@@ -67,7 +67,7 @@ pub(crate) struct Snapshots {
 }
 
 impl Snapshots {
-    fn cutoff(&self) -> f64 {
+    pub fn cutoff(&self) -> f64 {
         self.since.unwrap_or(f64::MAX).max(now() - KEEP)
     }
 

@@ -303,6 +303,7 @@ pub fn tool_name(id: &str) -> String {
         "pi" => "Pi",
         "hermes" => "Hermes",
         "amp" => "Amp",
+        "freebuff" => "Freebuff",
         other => return other.to_string(),
     }
     .to_string()
