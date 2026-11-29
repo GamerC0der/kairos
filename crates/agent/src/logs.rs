@@ -195,14 +195,16 @@ pub fn spawn(
                 s.restore(v);
             }
         }
+        let mut wsl = crate::wsl::Readers::new(state_path.with_file_name("wsl"));
         let mut projects = Lookups::new();
         let mut saved_text = String::new();
         let mut saved_at = Instant::now() - SAVE_EVERY;
         let mut sessions_saved = Instant::now();
         let (mut health, mut health_at) = (BTreeMap::<&'static str, Health>::new(), Instant::now());
         loop {
+            wsl.refresh(&saved);
             let mut reported = false;
-            for s in &mut srcs {
+            for s in srcs.iter_mut().chain(wsl.running()) {
                 let found = s.poll();
                 reported |= !found.is_empty();
                 // Read after the poll: anything it found was written before this, so a folder
@@ -242,7 +244,10 @@ pub fn spawn(
             }
             // What was just reported is saved as read right away, or a restart within the minute would report it again.
             if reported || saved_at.elapsed() >= SAVE_EVERY {
-                let state: Map<String, Value> = srcs.iter().map(|s| (s.name().to_string(), s.state())).collect();
+                // A reader for a distro that hasn't run since kairosd started keeps where it was.
+                let mut state: Map<String, Value> =
+                    saved.as_object().into_iter().flatten().filter(|(k, _)| k.contains("@wsl:")).map(|(k, v)| (k.clone(), v.clone())).collect();
+                state.extend(srcs.iter().chain(wsl.all()).map(|s| (s.name().to_string(), s.state())));
                 let text = Value::Object(state).to_string();
                 if text != saved_text {
                     save(&state_path, &text);
