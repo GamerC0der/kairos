@@ -32,6 +32,9 @@ pub struct Recorder {
     held_focus: Option<Event>,
     work: bool,
     left_work: Option<f64>,
+    // The newest of each fact about the computer from outside a session. They go out with the next event that does,
+    // at its time, so they never say when the computer was on.
+    held: Vec<Event>,
     today: Today,
     next_status: Instant,
 }
@@ -112,6 +115,10 @@ fn pending_pause(dir: &Path) -> Option<f64> {
     until.filter(|u| *u > now())
 }
 
+fn is_fact(k: &Kind) -> bool {
+    matches!(k, Kind::Start { .. } | Kind::Backends { .. } | Kind::Machine { .. } | Kind::WakatimeSetup { .. } | Kind::Exclusions { .. })
+}
+
 fn describe(e: &Event) -> String {
     let mut s = e.kind.name().to_string();
     match &e.kind {
@@ -150,12 +157,21 @@ impl Recorder {
             held_focus: None,
             work: false,
             left_work: None,
+            held: Vec::new(),
             today: Today::load(Local::now().date_naive()),
             next_status: Instant::now(),
         })
     }
 
     fn write(&mut self, e: Event) {
+        for mut f in std::mem::take(&mut self.held) {
+            f.ts = e.ts;
+            self.append(f);
+        }
+        self.append(e);
+    }
+
+    fn append(&mut self, e: Event) {
         match self.log.append(e) {
             Ok(written) => {
                 diag!("kairosd: {}", describe(&written));
@@ -172,6 +188,15 @@ impl Recorder {
             self.write(e);
         } else if let Err(err) = self.log.keep_local(&e) {
             diag!("kairosd: local write failed: {err}");
+        }
+    }
+
+    fn fact(&mut self, e: Event) {
+        if self.in_session(e.ts) {
+            self.write(e);
+        } else {
+            self.held.retain(|f| std::mem::discriminant(&f.kind) != std::mem::discriminant(&e.kind));
+            self.held.push(e);
         }
     }
 
@@ -213,7 +238,7 @@ impl Recorder {
             s.focus = b.focus;
             s.idle = b.idle;
         });
-        self.write(Event::new(now(), None, Kind::Backends { focus: b.focus.into(), idle: b.idle.into() }));
+        self.fact(Event::new(now(), None, Kind::Backends { focus: b.focus.into(), idle: b.idle.into() }));
     }
 
     fn start_presence(&mut self) {
@@ -254,6 +279,8 @@ impl Recorder {
                 }
             }
             Msg::Event(e) if matches!(e.kind, Kind::Focus { .. }) => self.focus(e),
+            Msg::Event(e) if matches!(e.kind, Kind::Screen { .. } | Kind::Slept { .. }) => self.send(e),
+            Msg::Event(e) if is_fact(&e.kind) => self.fact(e),
             Msg::Event(e) => self.write(e),
             Msg::Hook(e) => {
                 if self.hooks {
@@ -335,7 +362,7 @@ impl Recorder {
     }
 
     pub fn run(mut self, backends: Backends, rx: Receiver<Msg>) -> Result<()> {
-        self.write(Event::new(
+        self.fact(Event::new(
             now(),
             None,
             Kind::Start { version: env!("CARGO_PKG_VERSION").into(), os: std::env::consts::OS.into() },
@@ -536,5 +563,25 @@ mod tests {
         let kept: Vec<Event> = local.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let kept: Vec<&str> = kept.iter().map(|e| e.kind.name()).collect();
         assert_eq!(kept, ["present", "focus", "idle"]);
+    }
+
+    #[test]
+    fn facts_about_the_computer_from_outside_a_session_go_out_with_the_next_event_at_its_time() {
+        let (mut rec, dir) = recorder("facts");
+        let backends = |ts: f64, idle: &str| Event::new(ts, None, Kind::Backends { focus: "x11".into(), idle: idle.into() });
+        rec.handle(Msg::Event(backends(950.0, "a")));
+        rec.handle(Msg::Event(focus(1000.0, Class::Other)));
+        rec.handle(Msg::Event(Event::new(2000.0, None, Kind::Start { version: "v".into(), os: "linux".into() })));
+        rec.handle(Msg::Event(backends(2100.0, "b")));
+        rec.handle(Msg::Event(backends(2200.0, "c")));
+        rec.handle(Msg::Event(Event::new(2300.0, None, Kind::Screen { locked: true })));
+        rec.handle(Msg::Event(Event::new(2400.0, None, Kind::Slept { secs: 600.0 })));
+        rec.handle(Msg::Event(focus(3000.0, Class::Editor)));
+        let sent: Vec<(f64, &str)> = rec.today.events.iter().map(|e| (e.ts, e.kind.name())).collect();
+        assert_eq!(sent, [(900.0, "focus"), (950.0, "backends"), (1000.0, "focus"), (3000.0, "start"), (3000.0, "backends"), (3000.0, "focus")]);
+        assert!(matches!(&rec.today.events[4].kind, Kind::Backends { idle, .. } if idle == "c"));
+        let local = std::fs::read_to_string(dir.0.join(format!("local-{}.jsonl", Local::now().format("%Y-%m-%d")))).unwrap();
+        let kept: Vec<Event> = local.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(kept.iter().map(|e| e.kind.name()).collect::<Vec<_>>(), ["screen", "slept"]);
     }
 }
