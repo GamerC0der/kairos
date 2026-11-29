@@ -559,7 +559,7 @@ fn is_agent(class: Class) -> bool {
     matches!(class, Class::AgentTerminal | Class::AgentApp | Class::WebAgent | Class::Editor)
 }
 
-fn is_work(class: Class) -> bool {
+pub fn is_work(class: Class) -> bool {
     is_agent(class) || matches!(class, Class::Terminal | Class::Testing | Class::Docs)
 }
 

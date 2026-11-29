@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{Local, NaiveDate, TimeZone};
-use kairos_core::credit::{total_credit_secs, Rule};
+use kairos_core::credit::{is_work, total_credit_secs, Rule, BRIDGE_MAX_SECS};
 use kairos_core::event::{input_bits, load_events, log_files, Event, Kind, INPUT_WINDOW_SECS};
 use kairos_core::paths;
 
@@ -30,6 +30,8 @@ pub struct Recorder {
     // The newest focus seen while paused, written when tracking resumes so credit starts from the
     // window that is actually in front.
     held_focus: Option<Event>,
+    work: bool,
+    left_work: Option<f64>,
     today: Today,
     next_status: Instant,
 }
@@ -146,6 +148,8 @@ impl Recorder {
             injected: Seen::default(),
             paused_until: pending_pause(dir),
             held_focus: None,
+            work: false,
+            left_work: None,
             today: Today::load(Local::now().date_naive()),
             next_status: Instant::now(),
         })
@@ -159,6 +163,35 @@ impl Recorder {
             }
             Err(err) => diag!("kairosd: write failed: {err}"),
         }
+    }
+
+    /// Presence goes out only in a coding session: while a coding window is in front and for BRIDGE_MAX_SECS after it
+    /// left, the longest stretch away that can still earn credit. The rest stays on this computer.
+    fn send(&mut self, e: Event) {
+        if self.in_session(e.ts) {
+            self.write(e);
+        } else if let Err(err) = self.log.keep_local(&e) {
+            diag!("kairosd: local write failed: {err}");
+        }
+    }
+
+    fn in_session(&self, t: f64) -> bool {
+        self.work || self.left_work.is_some_and(|l| t - l <= BRIDGE_MAX_SECS)
+    }
+
+    fn focus(&mut self, e: Event) {
+        let Kind::Focus { class, .. } = &e.kind else { return self.write(e) };
+        if is_work(*class) {
+            // A new session's first present must not carry input from before it.
+            if !self.in_session(e.ts) {
+                self.start_presence();
+            }
+            self.work = true;
+        } else if self.work {
+            self.work = false;
+            self.left_work = Some(e.ts);
+        }
+        self.send(e);
     }
 
     fn publish(&mut self) {
@@ -207,7 +240,7 @@ impl Recorder {
         }
         if let Some(mut f) = self.held_focus.take() {
             f.ts = now();
-            self.write(f);
+            self.focus(f);
         }
         self.start_presence();
         self.publish();
@@ -220,6 +253,7 @@ impl Recorder {
                     self.held_focus = Some(e);
                 }
             }
+            Msg::Event(e) if matches!(e.kind, Kind::Focus { .. }) => self.focus(e),
             Msg::Event(e) => self.write(e),
             Msg::Hook(e) => {
                 if self.hooks {
@@ -252,7 +286,7 @@ impl Recorder {
                 if self.active {
                     self.active = false;
                     if !self.paused() {
-                        self.write(Event::new(now(), None, Kind::Idle {}));
+                        self.send(Event::new(now(), None, Kind::Idle {}));
                     }
                 }
             }
@@ -270,7 +304,7 @@ impl Recorder {
 
     fn write_present(&mut self, ts: f64) {
         let (input, keys, injected) = (self.input.bits(ts), self.keys.bits(ts), self.injected.bits(ts));
-        self.write(Event::new(ts, None, Kind::Present { input, keys, injected }));
+        self.send(Event::new(ts, None, Kind::Present { input, keys, injected }));
     }
 
     fn tick(&mut self) {
@@ -320,7 +354,7 @@ impl Recorder {
 
 #[cfg(test)]
 mod tests {
-    use kairos_core::event::{FileChange, Via};
+    use kairos_core::event::{Class, FileChange, Via};
 
     use super::*;
 
@@ -389,7 +423,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kairos-recorder-{}-{name}", std::process::id()));
         let mut rec = Recorder::open(&dir, status::shared(), false).unwrap();
         rec.today = Today { date: Local::now().date_naive(), events: Vec::new() };
+        rec.handle(Msg::Event(focus(900.0, Class::Editor)));
         (rec, TestDir(dir))
+    }
+
+    fn focus(ts: f64, class: Class) -> Event {
+        Event::new(ts, None, Kind::Focus { class, app: None, testing: None })
     }
 
     fn last_present_input(rec: &Recorder) -> Option<String> {
@@ -477,5 +516,25 @@ mod tests {
         assert_eq!(last_present_input(&rec).as_deref(), Some("000000000000000"));
         let Kind::Present { keys, injected, .. } = &rec.today.events.last().unwrap().kind else { panic!("not a present") };
         assert_eq!((keys.as_deref(), injected.as_deref()), (Some("000000000000000"), Some("000000000000000")));
+    }
+
+    #[test]
+    fn presence_away_from_coding_stays_on_the_computer_past_the_longest_bridge() {
+        let (mut rec, dir) = recorder("session");
+        rec.handle(Msg::PresenceReady);
+        rec.handle(Msg::Event(focus(1000.0, Class::Other)));
+        rec.write_present(1000.0 + BRIDGE_MAX_SECS);
+        rec.write_present(1001.0 + BRIDGE_MAX_SECS);
+        rec.handle(Msg::Event(focus(1300.0, Class::BrowserUnknown)));
+        rec.handle(Msg::Idled);
+        rec.handle(Msg::Resumed);
+        rec.handle(Msg::Event(focus(1400.0, Class::Terminal)));
+        rec.write_present(1460.0);
+        let sent: Vec<(f64, &str)> = rec.today.events.iter().map(|e| (e.ts, e.kind.name())).collect();
+        assert_eq!(sent, [(900.0, "focus"), (1000.0, "focus"), (1000.0 + BRIDGE_MAX_SECS, "present"), (1400.0, "focus"), (1460.0, "present")]);
+        let local = std::fs::read_to_string(dir.0.join(format!("local-{}.jsonl", Local::now().format("%Y-%m-%d")))).unwrap();
+        let kept: Vec<Event> = local.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let kept: Vec<&str> = kept.iter().map(|e| e.kind.name()).collect();
+        assert_eq!(kept, ["present", "focus", "idle"]);
     }
 }

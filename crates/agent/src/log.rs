@@ -78,6 +78,14 @@ impl Log {
         self.write(e)
     }
 
+    /// Writes `e` to local-<day>.jsonl, which stays on this computer: it is outside the chain and never uploaded.
+    pub fn keep_local(&self, e: &Event) -> Result<()> {
+        let day = Local::now().format("%Y-%m-%d");
+        let mut file = OpenOptions::new().create(true).append(true).open(self.dir.join(format!("local-{day}.jsonl")))?;
+        file.write_all((serde_json::to_string(e)? + "\n").as_bytes())?;
+        Ok(())
+    }
+
     fn write(&mut self, mut e: Event) -> Result<Event> {
         e.seal(&self.last_hash);
         let mut line = serde_json::to_string(&e)?;
