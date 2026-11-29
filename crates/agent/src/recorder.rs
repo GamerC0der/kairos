@@ -32,8 +32,8 @@ pub struct Recorder {
     held_focus: Option<Event>,
     work: bool,
     left_work: Option<f64>,
-    // The newest of each fact about the computer from outside a session. They go out with the next event that does,
-    // at its time, so they never say when the computer was on.
+    // Facts about the computer and kairosd from outside a session, the newest of each (counts added up). They go out
+    // with the next event that does, at its time, so they never say when the computer was on.
     held: Vec<Event>,
     today: Today,
     next_status: Instant,
@@ -116,7 +116,25 @@ fn pending_pause(dir: &Path) -> Option<f64> {
 }
 
 fn is_fact(k: &Kind) -> bool {
-    matches!(k, Kind::Start { .. } | Kind::Backends { .. } | Kind::Machine { .. } | Kind::WakatimeSetup { .. } | Kind::Exclusions { .. })
+    matches!(
+        k,
+        Kind::Start { .. }
+            | Kind::Backends { .. }
+            | Kind::Machine { .. }
+            | Kind::WakatimeSetup { .. }
+            | Kind::Exclusions { .. }
+            | Kind::Blocked { .. }
+            | Kind::Uploads { .. }
+            | Kind::Reader { .. }
+    )
+}
+
+fn same_fact(a: &Event, b: &Event) -> bool {
+    match (&a.kind, &b.kind) {
+        (Kind::Blocked { folder: x, .. }, Kind::Blocked { folder: y, .. }) => x == y,
+        (Kind::Reader { .. }, Kind::Reader { .. }) => a.harness == b.harness,
+        _ => std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind),
+    }
 }
 
 fn describe(e: &Event) -> String {
@@ -191,13 +209,19 @@ impl Recorder {
         }
     }
 
-    fn fact(&mut self, e: Event) {
+    fn fact(&mut self, mut e: Event) {
         if self.in_session(e.ts) {
-            self.write(e);
-        } else {
-            self.held.retain(|f| std::mem::discriminant(&f.kind) != std::mem::discriminant(&e.kind));
-            self.held.push(e);
+            return self.write(e);
         }
+        if let Some(i) = self.held.iter().position(|f| same_fact(f, &e)) {
+            // Counts held from earlier add up; for the rest the newest wins.
+            match (&mut e.kind, self.held.remove(i).kind) {
+                (Kind::Reader { read, unreadable }, Kind::Reader { read: r, unreadable: u }) => (*read, *unreadable) = (*read + r, *unreadable + u),
+                (Kind::Uploads { failed, since }, Kind::Uploads { failed: f, since: s }) => (*failed, *since) = (*failed + f, since.min(s)),
+                _ => {}
+            }
+        }
+        self.held.push(e);
     }
 
     fn in_session(&self, t: f64) -> bool {
@@ -279,7 +303,8 @@ impl Recorder {
                 }
             }
             Msg::Event(e) if matches!(e.kind, Kind::Focus { .. }) => self.focus(e),
-            Msg::Event(e) if matches!(e.kind, Kind::Screen { .. } | Kind::Slept { .. }) => self.send(e),
+            // A receipt is stamped when it arrives, so held back it would still say when the computer was on.
+            Msg::Event(e) if matches!(e.kind, Kind::Screen { .. } | Kind::Slept { .. } | Kind::Receipt { .. }) => self.send(e),
             Msg::Event(e) if is_fact(&e.kind) => self.fact(e),
             Msg::Event(e) => self.write(e),
             Msg::Hook(e) => {
@@ -583,5 +608,42 @@ mod tests {
         let local = std::fs::read_to_string(dir.0.join(format!("local-{}.jsonl", Local::now().format("%Y-%m-%d")))).unwrap();
         let kept: Vec<Event> = local.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(kept.iter().map(|e| e.kind.name()).collect::<Vec<_>>(), ["screen", "slept"]);
+    }
+
+    #[test]
+    fn what_kairosd_says_about_itself_outside_a_session_never_sends_the_held_facts_early() {
+        use kairos_core::event::Guarded;
+        let (mut rec, dir) = recorder("about-itself");
+        let reader = |ts: f64, read: u64| {
+            let mut e = Event::new(ts, None, Kind::Reader { read, unreadable: 1 });
+            e.harness = Some("codex".into());
+            e
+        };
+        rec.handle(Msg::Event(focus(1000.0, Class::Other)));
+        rec.handle(Msg::Event(Event::new(2000.0, None, Kind::Start { version: "v".into(), os: "macos".into() })));
+        rec.handle(Msg::Event(Event::new(2001.0, None, Kind::Blocked { folder: Guarded::Documents, blocked: false })));
+        rec.handle(Msg::Event(Event::new(2002.0, None, Kind::Blocked { folder: Guarded::Desktop, blocked: true })));
+        rec.handle(Msg::Event(Event::new(2005.0, None, Kind::Receipt { token: "t".into() })));
+        rec.handle(Msg::Event(Event::new(2010.0, None, Kind::Uploads { failed: 2, since: 1900.0 })));
+        rec.handle(Msg::Event(Event::new(2020.0, None, Kind::Uploads { failed: 1, since: 2015.0 })));
+        rec.handle(Msg::Event(reader(2100.0, 10)));
+        rec.handle(Msg::Event(reader(2200.0, 5)));
+        let sent: Vec<&str> = rec.today.events.iter().map(|e| e.kind.name()).collect();
+        assert_eq!(sent, ["focus", "focus"], "nothing goes out before a session");
+
+        rec.handle(Msg::Event(focus(3000.0, Class::Editor)));
+        let sent: Vec<(f64, &str)> = rec.today.events.iter().skip(2).map(|e| (e.ts, e.kind.name())).collect();
+        assert_eq!(
+            sent,
+            [(3000.0, "start"), (3000.0, "blocked"), (3000.0, "blocked"), (3000.0, "uploads"), (3000.0, "reader"), (3000.0, "focus")]
+        );
+        let Kind::Uploads { failed, since } = rec.today.events[5].kind else { panic!("not uploads") };
+        assert_eq!((failed, since), (3, 1900.0));
+        assert!(matches!(rec.today.events[6].kind, Kind::Reader { read: 15, unreadable: 2 }));
+        let local = std::fs::read_to_string(dir.0.join(format!("local-{}.jsonl", Local::now().format("%Y-%m-%d")))).unwrap();
+        assert_eq!(local.lines().map(|l| serde_json::from_str::<Event>(l).unwrap().kind.name()).collect::<Vec<_>>(), ["receipt"]);
+
+        rec.handle(Msg::Event(Event::new(3050.0, None, Kind::Receipt { token: "u".into() })));
+        assert_eq!(rec.today.events.last().map(|e| e.kind.name()), Some("receipt"), "in a session a receipt goes out");
     }
 }
