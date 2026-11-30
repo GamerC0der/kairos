@@ -245,7 +245,6 @@ fn runs(msgs: &[Value]) -> Vec<Run> {
 #[derive(Default)]
 struct History {
     last: Option<f64>,
-    model: Option<String>,
     sent: Vec<f64>,
     steered: Vec<f64>,
 }
@@ -256,7 +255,6 @@ fn history(state: &Value) -> History {
     let at = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|t| *t > 0.0).map(|t| t / 1000.0);
     let mut h = History {
         last: at(a.get("lastActivityAt")),
-        model: a.pointer("/contextTokenBaseline/model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_string),
         ..History::default()
     };
     for m in a.get("messageHistory").and_then(Value::as_array).into_iter().flatten() {
@@ -299,7 +297,6 @@ fn chat(msgs: &[Value], state: &Value, seen: f64, session: &str, cwd: &Path, ver
             // Missed while it ran, or cut off: the last thing it did before the next prompt.
             (false, _) => (Some(h.sent.iter().copied().filter(ours).chain(ended).reduce(f64::max).unwrap_or(bound)), !complete),
         };
-        let model = ended.filter(|_| complete).and(h.model.clone());
         let mut reply = Reply::default();
         match ai.get("blocks").and_then(Value::as_array) {
             Some(blocks) if !blocks.is_empty() => walk(blocks, true, shell, &mut reply),
@@ -319,7 +316,8 @@ fn chat(msgs: &[Value], state: &Value, seen: f64, session: &str, cwd: &Path, ver
             shape: Some(prompt_shape(&text)),
             digest: Some(digest(&text)),
             version: version.map(str::to_string),
-            model,
+            // The free tier writes an opaque token where the model name goes, so no model leaves the device.
+            model: None,
             started,
             done,
             reply_words: reply.words,
@@ -541,7 +539,7 @@ mod tests {
         json!({ "traceSessionId": "trace-1", "output": { "type": "lastMessage", "value": [] }, "sessionState": {
             "fileContext": { "projectRoot": "/w/p", "cwd": "/w/p", "fileTree": [] },
             "mainAgentState": { "agentId": "main", "agentType": "base2-free", "messageHistory": history, "lastActivityAt": last.map(ms),
-                                "contextTokenCount": 5200, "contextTokenBaseline": { "model": "z-ai/glm-4.6", "tokens": 5200, "estimatedTokens": 4800 },
+                                "contextTokenCount": 5200, "contextTokenBaseline": { "model": "fbm1.AAEAAQAAAGxvY2FsLXRlc3Q", "tokens": 5200, "estimatedTokens": 4800 },
                                 "subagents": [] } } })
     }
 
@@ -634,7 +632,7 @@ mod tests {
         assert!(matches!(&out[5].kind, Kind::AgentCommit { sha: Some(sha), .. } if sha == "abc1234"));
         assert_eq!(out[6].ts, t0 + 31.0);
         let Kind::ReplyDone { reply_words, tools, files_changed, model, .. } = &out[6].kind else { panic!() };
-        assert_eq!((*reply_words, *tools, *files_changed, model.as_deref()), (10, 3, 5, Some("z-ai/glm-4.6")));
+        assert_eq!((*reply_words, *tools, *files_changed, model.as_deref()), (10, 3, 5, None));
 
         // After a restart nothing goes out twice, and a turn still running gets its prompt only.
         let mut again = Freebuff::new(vec![dir.clone()]);
