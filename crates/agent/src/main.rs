@@ -138,7 +138,8 @@ fn run(replace: Option<u32>) -> Result<()> {
     let (ftx, frx) = mpsc::channel();
     focus::spawn(frx, tx.clone(), wtx, browser.clone(), excluded.clone());
     let backends = platform::spawn(Sinks { foreground: ftx, events: tx.clone() });
-    let waka = api::Wakatime { shadow, sessions, bound };
+    let upstream_of = dir.clone();
+    let waka = api::Wakatime { shadow, sessions, bound, upstream: Box::new(move || kairos_core::wakatime::upstream(&upstream_of)) };
     api::spawn(api::Ctx::new(paths::API_PORT, dir.clone(), status.clone(), browser, excluded, tx.clone(), relay, waka), paths::API_PORT);
     diag!("kairosd: started, log dir {}", dir.display());
 

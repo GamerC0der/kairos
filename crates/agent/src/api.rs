@@ -14,6 +14,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::Local;
 use kairos_core::project::project_of;
+use kairos_core::wakatime::Upstream;
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -39,6 +40,7 @@ const EXTENSION_SCHEMES: &[&str] = &["chrome-extension://", "moz-extension://", 
 type PortProject = Box<dyn Fn(u16) -> Option<String> + Send + Sync>;
 type EditorKey = Box<dyn Fn() -> Option<String> + Send + Sync>;
 type PassOn = Box<dyn Fn(Entry) + Send + Sync>;
+type UpstreamOf = Box<dyn Fn() -> Option<Upstream> + Send + Sync>;
 
 pub struct Ctx {
     hosts: [String; 2],
@@ -53,6 +55,8 @@ pub struct Ctx {
     sessions: Arc<Sessions>,
     /// Whether kairosd has the port, which another account's kairosd may hold instead.
     bound: Arc<AtomicBool>,
+    upstream: UpstreamOf,
+    today: wakatime::Today,
     extension_seen: Mutex<Option<Instant>>,
 }
 
@@ -61,6 +65,7 @@ pub struct Wakatime {
     pub shadow: Arc<Shadow>,
     pub sessions: Arc<Sessions>,
     pub bound: Arc<AtomicBool>,
+    pub upstream: UpstreamOf,
 }
 
 impl Ctx {
@@ -111,6 +116,8 @@ impl Ctx {
             shadow: waka.shadow,
             sessions: waka.sessions,
             bound: waka.bound,
+            upstream: waka.upstream,
+            today: wakatime::Today::default(),
             extension_seen: Mutex::new(None),
         }
     }
@@ -407,7 +414,18 @@ fn dispatch(ctx: &Ctx, req: &Req, route: Route, body: &[u8]) -> Resp {
         Route::Resume => resume(ctx, body),
         Route::Heartbeats => heartbeats(ctx, body, req, Via::Relay),
         Route::Shadow => heartbeats(ctx, body, req, Via::Shadow),
-        Route::Today => Resp::json(200, &wakatime::today(ctx.status.read().map(|s| s.today_secs).unwrap_or(0.0))),
+        Route::Today => today(ctx, req),
+    }
+}
+
+/// 502 when that server can't be asked: wakatime-cli calls it being offline, and plugins keep the text they show.
+fn today(ctx: &Ctx, req: &Req) -> Resp {
+    match (ctx.upstream)() {
+        Some(to) => match ctx.today.ask(&to, req.user_agent, req.timezone) {
+            Some(answer) => Resp::json(200, &answer),
+            None => Resp::error(502, "the WakaTime server didn't answer"),
+        },
+        None => Resp::json(200, &wakatime::today(ctx.status.read().map(|s| s.today_secs).unwrap_or(0.0))),
     }
 }
 
@@ -608,6 +626,7 @@ mod tests {
             shadow: Arc::new(Shadow::with_key(SHADOW_KEY.into())),
             sessions: Arc::new(Sessions::in_memory()),
             bound: Arc::new(AtomicBool::new(false)),
+            upstream: Box::new(|| None),
         }
     }
 
@@ -1122,6 +1141,91 @@ mod tests {
         status::set(&ctx.status, |s| s.today_secs = 4_000.0);
         let resp = handle(&ctx, &plugin("GET", today, Some(&basic)), b"");
         assert_eq!((resp.status, json_of(&resp)["data"]["grand_total"]["text"].as_str()), (200, Some("1 hr 6 mins")));
+    }
+
+    /// A stand-in for Hackatime that answers `status` with `body` and reports each request's path and headers.
+    fn wakatime_server(status: u16, body: &'static str) -> (String, Receiver<(String, Option<String>, Option<String>)>) {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/hackatime/v1", server.server_addr().to_ip().unwrap());
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let _ = tx.send((request.url().to_string(), header(&request, "Authorization"), header(&request, "Timezone")));
+                let _ = request.respond(Response::from_string(body).with_status_code(status));
+            }
+        });
+        (url, rx)
+    }
+
+    fn ctx_passing_today_to(port: u16, url: &str) -> Arc<Ctx> {
+        let (tx, _rx) = mpsc::channel();
+        let to = Upstream { url: url.into(), key: "hackatime-key".into() };
+        let waka = Wakatime { upstream: Box::new(move || Some(to.clone())), ..waka() };
+        let ctx = Ctx::with_lookups(port, status::shared(), Arc::new(BrowserState::default()), no_exclusions(), tx, Box::new(|_| None), Box::new(|| Some(KEY.to_string())), Box::new(|_| {}), waka);
+        Arc::new(ctx)
+    }
+
+    #[test]
+    fn the_status_bar_shows_what_hackatime_says() {
+        let hackatime = r#"{"data":{"grand_total":{"text":"1 hr 20 mins / 3h goal","total_seconds":4800},"goal":{"target_seconds":10800}}}"#;
+        let (url, seen) = wakatime_server(200, hackatime);
+        let ctx = ctx_passing_today_to(PORT, &url);
+        status::set(&ctx.status, |s| s.today_secs = 4_000.0);
+        let basic = format!("Basic {}", BASE64.encode(KEY));
+        let ask = Req { timezone: Some("Asia/Kolkata"), ..plugin("GET", "/wakatime/v1/users/current/statusbar/today", Some(&basic)) };
+        for _ in 0..2 {
+            let resp = handle(&ctx, &ask, b"");
+            assert_eq!((resp.status, json_of(&resp)), (200, serde_json::from_str::<Value>(hackatime).unwrap()));
+        }
+        let (path, auth, timezone) = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(path, "/api/hackatime/v1/users/current/statusbar/today");
+        assert_eq!(auth, Some(format!("Basic {}", BASE64.encode("hackatime-key"))));
+        assert_eq!(timezone.as_deref(), Some("Asia/Kolkata"));
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "asked once a minute");
+
+        let (down, _) = wakatime_server(500, "oops");
+        let closed = format!("http://{}", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+        for url in [down.as_str(), closed.as_str()] {
+            let resp = handle(&ctx_passing_today_to(PORT, url), &ask, b"");
+            assert_eq!(resp.status, 502, "{url}");
+        }
+    }
+
+    /// What a plugin's status bar gets: the official wakatime-cli asked for today the way vscode-wakatime asks.
+    #[test]
+    #[ignore = "downloads the official wakatime-cli and runs it"]
+    fn the_real_wakatime_cli_prints_hackatimes_status_bar_text() {
+        let tmp = std::env::temp_dir().join(format!("kairos-api-today-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("wakatime.cfg"), "[settings]\n").unwrap();
+        let cli = kairos_core::wakatime_cli::install_in(&tmp.join("cli")).unwrap();
+        let today = |upstream: &str| {
+            let server = Arc::new(Server::http(("127.0.0.1", 0)).unwrap());
+            let port = server.server_addr().to_ip().unwrap().port();
+            let ctx = ctx_passing_today_to(port, upstream);
+            thread::spawn(move || serve(server, &ctx));
+            let out = std::process::Command::new(&cli)
+                .args(["--today", "--output", "json", "--plugin", "vscode/1.106.0 vscode-wakatime/25.3.0", "--key", KEY])
+                .args(["--api-url", &format!("http://127.0.0.1:{port}/wakatime/v1")])
+                .arg("--config")
+                .arg(tmp.join("wakatime.cfg"))
+                .arg("--log-file")
+                .arg(tmp.join("wakatime.log"))
+                .env("WAKATIME_HOME", &tmp)
+                .output()
+                .unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+
+        let (url, _seen) = wakatime_server(200, r#"{"data":{"grand_total":{"text":"1 hr 20 mins / 3h goal","total_seconds":4800}}}"#);
+        let (code, out) = today(&url);
+        assert_eq!(code, Some(0), "{out}");
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["text"], "1 hr 20 mins / 3h goal");
+
+        let (down, _) = wakatime_server(503, "down");
+        assert_eq!(today(&down).0, Some(102), "the code vscode-wakatime takes as offline, keeping its text");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

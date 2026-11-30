@@ -1,13 +1,19 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use kairos_core::event::{Event, Kind, MAX_PATH_LEN};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::Project;
-use kairos_core::wakatime::{self, editor, from_agent, Released};
+use kairos_core::wakatime::{self, editor, from_agent, Released, Upstream};
+use reqwest::blocking::Client;
+use reqwest::header::{HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
+use reqwest::redirect::Policy;
 use serde_json::{json, Value};
 
 use crate::diag::diag;
@@ -200,6 +206,74 @@ pub fn today(secs: f64) -> Value {
             "categories": [],
         }
     })
+}
+
+/// Plugins ask about once a minute per editor window.
+const TODAY_FOR: Duration = Duration::from_secs(60);
+const MAX_TODAY_BODY: u64 = 64 * 1024;
+
+/// The status bar answer from the server the person's WakaTime config used before Kairos, as it gave it, so plugins
+/// keep showing what that server shows (Hackatime adds the daily goal there and words it the person's way). Asked at
+/// most once a minute, failures included, so a server that hangs can't keep the API's workers busy.
+#[derive(Default)]
+pub struct Today {
+    client: OnceLock<Option<Client>>,
+    last: Mutex<Option<(Instant, Upstream, Option<Value>)>>,
+}
+
+impl Today {
+    pub fn ask(&self, to: &Upstream, user_agent: Option<&str>, timezone: Option<&str>) -> Option<Value> {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, from, answer)) = last.as_ref() {
+            if from == to && at.elapsed() < TODAY_FOR {
+                return answer.clone();
+            }
+        }
+        let answer = match self.fetch(to, user_agent, timezone) {
+            Ok(answer) => Some(answer),
+            Err(why) => {
+                if !matches!(last.as_ref(), Some((_, from, None)) if from == to) {
+                    diag!("kairosd: status bar: {} {why}", to.host());
+                }
+                None
+            }
+        };
+        *last = Some((Instant::now(), to.clone(), answer.clone()));
+        answer
+    }
+
+    fn fetch(&self, to: &Upstream, user_agent: Option<&str>, timezone: Option<&str>) -> Result<Value, String> {
+        let client = self.client.get_or_init(|| {
+            Client::builder()
+                .timeout(Duration::from_secs(10))
+                .redirect(Policy::none())
+                .user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .ok()
+        });
+        let client = client.as_ref().ok_or("has no http client")?;
+        let mut auth = HeaderValue::from_str(&format!("Basic {}", BASE64.encode(&to.key))).map_err(|_| "the saved api key can't be used")?;
+        auth.set_sensitive(true);
+        let mut request = client
+            .get(format!("{}/users/current/statusbar/today", to.url))
+            .header(AUTHORIZATION, auth)
+            .header(ACCEPT, "application/json");
+        for (name, value) in [(USER_AGENT, user_agent), (HeaderName::from_static("timezone"), timezone)] {
+            if let Some(value) = value.and_then(|v| HeaderValue::from_str(v).ok()) {
+                request = request.header(name, value);
+            }
+        }
+        let res = request.send().map_err(|e| e.without_url().to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("answered {}", res.status()));
+        }
+        let mut body = Vec::new();
+        res.take(MAX_TODAY_BODY + 1).read_to_end(&mut body).map_err(|e| e.to_string())?;
+        if body.len() as u64 > MAX_TODAY_BODY {
+            return Err("answered too much".into());
+        }
+        serde_json::from_slice::<Value>(&body).ok().filter(Value::is_object).ok_or_else(|| "answered something other than json".into())
+    }
 }
 
 #[cfg(test)]
