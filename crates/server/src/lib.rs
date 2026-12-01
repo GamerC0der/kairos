@@ -11,6 +11,7 @@ pub mod credit;
 pub mod db;
 pub mod downloads;
 pub mod github;
+pub mod hackatime;
 pub mod jobs;
 pub mod leaderboard;
 pub mod limits;
@@ -49,6 +50,7 @@ pub struct App {
     pub limits: limits::Limiter,
     pub live: live::Hub,
     pub boards: web::leaderboards::Cache,
+    pub hackatime: hackatime::Cache,
     pub networks: networks::Table,
     pub ip_key: Option<[u8; 32]>,
     pub receipt_key: Option<[u8; 32]>,
@@ -88,6 +90,7 @@ impl App {
             limits: limits::Limiter::default(),
             live: live::Hub::default(),
             boards: web::leaderboards::Cache::default(),
+            hackatime: hackatime::Cache::default(),
             networks,
             ip_key,
             receipt_key,

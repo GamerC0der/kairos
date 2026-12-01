@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -16,10 +16,11 @@ use crate::aliases;
 use crate::api::stats::{by, hidden_projects, languages, load_carved, Span};
 use crate::auth::{User, USER_COLUMNS};
 use crate::credit::MAX_SPAN;
+use crate::hackatime::{self, Person, Status, MAX_PROJECTS};
 use crate::leaderboard::{self, Period};
 use crate::limits::{self, Bucket};
 use crate::programs::{self, Key};
-use crate::util::{bearer, err, now, Res};
+use crate::util::{bearer, err, now, urlenc, Res};
 use crate::{accounts, streak, St};
 
 const HEARTBEAT_TIMEOUT: f64 = 120.0;
@@ -121,6 +122,7 @@ async fn is_banned(st: &St, user_id: i64) -> Res<bool> {
 struct Target {
     user: User,
     trust: String,
+    slack: Option<String>,
 }
 
 /// Numeric id, then Slack id, then Hack Club Auth subject, then username (case-insensitive).
@@ -145,7 +147,7 @@ async fn find(st: &St, ident: &str) -> Res<Option<Target>> {
         .or_else(|| rows.iter().find(|r| r.get::<_, Option<String>>("slack_id").as_deref() == Some(ident)))
         .or_else(|| rows.iter().find(|r| r.get::<_, String>("hca_sub") == ident))
         .or_else(|| rows.iter().find(|r| r.get::<_, String>("username") == lower));
-    Ok(pick.map(|r| Target { user: User::from_row(r), trust: r.get("trust") }))
+    Ok(pick.map(|r| Target { user: User::from_row(r), trust: r.get("trust"), slack: r.get("slack_id") }))
 }
 
 struct Access {
@@ -177,6 +179,82 @@ async fn open(st: &St, caller: &Caller, ident: &str, endpoint: &str) -> Res<(Tar
         _ => return Err(err(StatusCode::FORBIDDEN, "user has disabled public stats")),
     };
     Ok((t, access))
+}
+
+enum Opened {
+    Kairos(Target, Access),
+    Hackatime(Response),
+}
+
+/// `open`, except that a program asking about someone with no Kairos account, by Slack id, gets Hackatime's own answer.
+async fn open_any(st: &St, h: &HeaderMap, uri: &Uri, p: &P, caller: &Caller, ident: &str, endpoint: &str) -> Res<Opened> {
+    match open(st, caller, ident, endpoint).await {
+        Ok((t, a)) => Ok(Opened::Kairos(t, a)),
+        Err(e) if e.status == StatusCode::NOT_FOUND && matches!(caller, Caller::Program(_)) && hackatime::slack_like(ident) => {
+            Ok(Opened::Hackatime(pass(st, h, uri, p, ident).await?))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn pass(st: &St, h: &HeaderMap, uri: &Uri, p: &P, slack: &str) -> Res<Response> {
+    let token = match hackatime::person(st, h, slack).await? {
+        Ok(person) => person.token,
+        Err(_) => return Ok(err(StatusCode::BAD_GATEWAY, "couldn't reach Hackatime").into_response()),
+    };
+    let mut pairs: Vec<(&String, &String)> = p.0.iter().filter(|(k, _)| k.as_str() != "api_key").collect();
+    pairs.sort();
+    let query: Vec<String> = pairs.iter().map(|(k, v)| format!("{}={}", urlenc(k), urlenc(v))).collect();
+    let path = if query.is_empty() { uri.path().to_string() } else { format!("{}?{}", uri.path(), query.join("&")) };
+    Ok(hackatime::forward(st, token.as_deref(), &path).await)
+}
+
+/// The Hackatime side of a program's read: None for everyone else, whose answers stay Kairos's alone.
+type Ht = Option<Result<Person, Status>>;
+
+async fn hackatime_side(st: &St, h: &HeaderMap, caller: &Caller, t: &Target) -> Res<Ht> {
+    if !matches!(caller, Caller::Program(_)) {
+        return Ok(None);
+    }
+    let Some(slack) = t.slack.as_deref() else { return Ok(Some(Err(Status::NoSlackId))) };
+    Ok(Some(hackatime::person(st, h, slack).await?))
+}
+
+fn skip(ht: Ht, why: Status) -> Ht {
+    ht.map(|_| Err(why))
+}
+
+/// Adds the Hackatime time from where Kairos wasn't to `iv`: Some((seconds added, status)) on a program's read.
+async fn add_unseen(st: &St, user_id: i64, ht: &Ht, win: (f64, f64), projects: Option<&[String]>, iv: &mut Vec<Interval>) -> Res<Option<(i64, Status)>> {
+    let p = match ht {
+        None => return Ok(None),
+        Some(Err(why)) => return Ok(Some((0, *why))),
+        Some(Ok(p)) => p,
+    };
+    match hackatime::unseen(st, user_id, p, win, projects).await? {
+        Ok(extra) => {
+            let secs = total_secs(&extra).round() as i64;
+            *iv = union(std::mem::take(iv).into_iter().chain(extra).collect());
+            Ok(Some((secs, Status::Ok)))
+        }
+        Err(why) => Ok(Some((0, why))),
+    }
+}
+
+fn split_json(extra: Option<(i64, Status)>) -> Option<Value> {
+    extra.map(|(secs, status)| json!({ "hackatime_seconds": secs, "hackatime": status.as_str() }))
+}
+
+/// Hackatime's projects in `win`, most time first, at most MAX_PROJECTS: the named ones, or else every one.
+async fn hackatime_projects(st: &St, p: &Person, win: (f64, f64), only: Option<&[String]>) -> Result<Vec<Value>, Status> {
+    let mut rows = hackatime::project_rows(st, p, win, only).await?;
+    rows.sort_by_key(|r| std::cmp::Reverse(r["total_seconds"].as_i64().unwrap_or(0)));
+    rows.truncate(MAX_PROJECTS);
+    Ok(rows)
+}
+
+fn row_names(rows: &[Value]) -> Vec<String> {
+    rows.iter().filter_map(|r| r["name"].as_str()).map(String::from).collect()
 }
 
 async fn hidden_for(st: &St, t: &Target, a: &Access) -> Res<HashSet<String>> {
@@ -444,23 +522,29 @@ async fn stats(
     State(st): State<St>,
     h: HeaderMap,
     ext: Extensions,
+    uri: Uri,
     Path(ident): Path<String>,
     Query(q): Query<HashMap<String, String>>,
-) -> Res<Json<Value>> {
+) -> Res<Response> {
     let p = P(q);
     let caller = authenticate(&st, &h, &ext, &p).await?;
-    let (t, access) = open(&st, &caller, &ident, "stats").await?;
+    let (t, access) = match open_any(&st, &h, &uri, &p, &caller, &ident, "stats").await? {
+        Opened::Kairos(t, a) => (t, a),
+        Opened::Hackatime(r) => return Ok(r),
+    };
     let u = &t.user;
 
     let start = strict(&p, "start_date")?;
     let end = strict(&p, "end_date")?;
-    let projects = canonical_filter(&st, u.id, p.get("filter_by_project").map(csv)).await?;
+    let named: Option<Vec<String>> = p.get("filter_by_project").map(csv);
+    let projects = canonical_filter(&st, u.id, named.clone()).await?;
     let features = p.raw("features").map_or_else(|| vec!["languages".to_string()], csv);
     let limit = p.raw("limit").map_or(0, to_i).max(0) as usize;
     let no_ai = p.is_true("no_ai_coding");
     let test = p.is_true("test_param");
     let hidden = hidden_for(&st, &t, &access).await?;
     let not_ai = |class: &str| !no_ai || category(class) != "ai coding";
+    let ht = hackatime_side(&st, &h, &caller, &t).await?;
 
     if p.is_true("total_seconds") {
         // Only this branch reads filter_by_category, and not in strict (test_param) mode. Kairos credit is
@@ -473,13 +557,24 @@ async fn stats(
         };
         let keep = |class: &str| not_ai(class) && cats.as_ref().is_none_or(|c| c.iter().any(|x| x == category(class)));
         let spans = credited(&st, u.id, win, projects.as_deref(), &hidden, keep).await?;
-        return Ok(Json(json!({ "total_seconds": total_secs(&intervals(&spans)).round() as i64 })));
+        // Hackatime's spans carry no category, so a category filter leaves its time out.
+        let ht = if cats.is_some() || no_ai { skip(ht, Status::CategoryFilter) } else { ht };
+        let mut iv = intervals(&spans);
+        let extra = add_unseen(&st, u.id, &ht, win, named.as_deref(), &mut iv).await?;
+        let mut body = json!({ "total_seconds": total_secs(&iv).round() as i64 });
+        if let Some(split) = split_json(extra) {
+            body["kairos"] = split;
+        }
+        return Ok(Json(body).into_response());
     }
 
     let win = (start.unwrap_or_else(|| years_ago(10)).floor(), end.map_or(next_midnight() - 1.0, f64::floor));
     let spans = credited(&st, u.id, win, projects.as_deref(), &hidden, not_ai).await?;
     let credit = intervals(&spans);
-    let total = total_secs(&credit).round() as i64;
+    let ht = if no_ai { skip(ht, Status::CategoryFilter) } else { ht };
+    let mut all = credit.clone();
+    let extra = add_unseen(&st, u.id, &ht, win, named.as_deref(), &mut all).await?;
+    let total = total_secs(&all).round() as i64;
 
     let (start_i, end_i) = (win.0 as i64, win.1 as i64);
     // Whole days only, and an integer average, as Hackatime computes them.
@@ -504,8 +599,24 @@ async fn stats(
         data["languages"] = json!(chunk(&languages(&st, u.id, &credit, win.0, win.1).await?, total, limit, true));
     }
     if features.iter().any(|f| f == "projects") {
-        let by_project = by(&spans.iter().collect::<Vec<_>>(), |s| s.project.clone().unwrap_or_default());
-        data["projects"] = json!(chunk(&by_project, total, limit, false));
+        let mut by_project: BTreeMap<String, f64> = by(&spans.iter().collect::<Vec<_>>(), |s| s.project.clone().unwrap_or_default()).into_iter().collect();
+        if let (Some(Ok(person)), Some((_, Status::Ok))) = (&ht, extra) {
+            let names = match &named {
+                Some(list) => Ok(list.clone()),
+                None => hackatime_projects(&st, person, win, None).await.map(|rows| row_names(&rows)),
+            };
+            if let Ok(names) = names {
+                if let Ok(list) = hackatime::unseen_by_project(&st, u.id, person, win, &names).await? {
+                    for (name, iv) in list {
+                        let secs = total_secs(&iv);
+                        if secs > 0.0 {
+                            *by_project.entry(name).or_default() += secs;
+                        }
+                    }
+                }
+            }
+        }
+        data["projects"] = json!(chunk(&by_project.into_iter().collect::<Vec<_>>(), total, limit, false));
     }
     if let Some(list) = projects.as_deref().filter(|_| p.raw("features").is_some_and(|f| f.contains("projects"))) {
         data["unique_total_seconds"] = json!(unique_seconds(&st, u.id, win, list, &hidden).await?);
@@ -522,13 +633,17 @@ async fn stats(
     for (class, secs) in &carved {
         *cats.entry(category(class)).or_default() += secs;
     }
-    let kairos = json!({
+    let mut kairos = json!({
         "focus_seconds": carved.iter().map(|(c, s)| (c.clone(), s.round() as i64)).collect::<BTreeMap<_, _>>(),
         "categories": cats.into_iter().map(|(c, s)| (c, s.round() as i64)).collect::<BTreeMap<_, _>>(),
         "agent_seconds": agent_seconds(&st, u.id, win, projects.as_deref(), &hidden).await?.round() as i64,
     });
+    if let Some((secs, status)) = extra {
+        kairos["hackatime_seconds"] = json!(secs);
+        kairos["hackatime"] = json!(status.as_str());
+    }
     data["kairos"] = kairos;
-    Ok(Json(json!({ "data": data, "trust_factor": trust_json(&t.trust) })))
+    Ok(Json(json!({ "data": data, "trust_factor": trust_json(&t.trust) })).into_response())
 }
 
 async fn heartbeat_projects(st: &St, user_id: i64, (start, end): (f64, f64)) -> Res<BTreeSet<String>> {
@@ -549,19 +664,38 @@ async fn projects(
     State(st): State<St>,
     h: HeaderMap,
     ext: Extensions,
+    uri: Uri,
     Path(ident): Path<String>,
     Query(q): Query<HashMap<String, String>>,
-) -> Res<Json<Value>> {
+) -> Res<Response> {
     let p = P(q);
     let caller = authenticate(&st, &h, &ext, &p).await?;
-    let (t, access) = open(&st, &caller, &ident, "projects").await?;
+    let (t, access) = match open_any(&st, &h, &uri, &p, &caller, &ident, "projects").await? {
+        Opened::Kairos(t, a) => (t, a),
+        Opened::Hackatime(r) => return Ok(r),
+    };
     let hidden = hidden_for(&st, &t, &access).await?;
     let since = lenient(&p, &["since", "start", "start_date"], ((now() - 30.0 * DAY) / DAY).floor() * DAY);
     let until = lenient(&p, &["until", "until_date", "end", "end_date"], now());
     let mut names = heartbeat_projects(&st, t.user.id, (since, until)).await?;
     names.extend(credited(&st, t.user.id, (since, until), None, &hidden, |_| true).await?.into_iter().filter_map(|s| s.project));
     names.retain(|n| !hidden.contains(n));
-    Ok(Json(json!({ "projects": names })))
+    let mut body = json!({});
+    if let Some(ht) = hackatime_side(&st, &h, &caller, &t).await? {
+        let status = match ht {
+            Ok(person) => match hackatime::project_names(&st, &person, (since, until)).await {
+                Ok(theirs) => {
+                    names.extend(theirs);
+                    Status::Ok
+                }
+                Err(why) => why,
+            },
+            Err(why) => why,
+        };
+        body["kairos"] = json!({ "hackatime": status.as_str() });
+    }
+    body["projects"] = json!(names);
+    Ok(Json(body).into_response())
 }
 
 async fn project_rows(st: &St, t: &Target, hidden: &HashSet<String>, win: (f64, f64), only: Option<&[String]>) -> Res<Vec<Value>> {
@@ -631,6 +765,39 @@ async fn project_rows(st: &St, t: &Target, hidden: &HashSet<String>, win: (f64, 
     Ok(rows.into_iter().map(|r| r.1).collect())
 }
 
+/// Adds each Hackatime project's time from where Kairos wasn't: to the row of the same name, or as a row of its own.
+async fn add_hackatime_rows(st: &St, user_id: i64, ht: &Ht, win: (f64, f64), only: Option<&[String]>, rows: &mut Vec<Value>) -> Res<Option<Status>> {
+    let p = match ht {
+        None => return Ok(None),
+        Some(Err(why)) => return Ok(Some(*why)),
+        Some(Ok(p)) => p,
+    };
+    let theirs = match hackatime_projects(st, p, win, only).await {
+        Ok(r) => r,
+        Err(why) => return Ok(Some(why)),
+    };
+    let unseen = match hackatime::unseen_by_project(st, user_id, p, win, &row_names(&theirs)).await? {
+        Ok(u) => u,
+        Err(why) => return Ok(Some(why)),
+    };
+    for row in rows.iter_mut() {
+        row["hackatime_seconds"] = json!(0);
+    }
+    for (name, iv) in unseen {
+        let secs = total_secs(&iv).round() as i64;
+        if let Some(row) = rows.iter_mut().find(|r| r["name"] == name.as_str()) {
+            row["total_seconds"] = json!(row["total_seconds"].as_i64().unwrap_or(0) + secs);
+            row["hackatime_seconds"] = json!(secs);
+        } else if let Some(mut row) = theirs.iter().find(|r| r["name"] == name.as_str()).cloned() {
+            row["total_seconds"] = json!(secs);
+            row["hackatime_seconds"] = json!(secs);
+            rows.push(row);
+        }
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r["total_seconds"].as_i64().unwrap_or(0)));
+    Ok(Some(Status::Ok))
+}
+
 fn details_window(p: &P) -> (f64, f64) {
     (lenient(p, &["start", "start_date"], years_ago(1)), lenient(p, &["end", "end_date"], now()))
 }
@@ -639,70 +806,112 @@ async fn project(
     State(st): State<St>,
     h: HeaderMap,
     ext: Extensions,
+    uri: Uri,
     Path((ident, name)): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
-) -> Res<Json<Value>> {
+) -> Res<Response> {
     let p = P(q);
     let caller = authenticate(&st, &h, &ext, &p).await?;
-    let (t, access) = open(&st, &caller, &ident, "project").await?;
+    let (t, access) = match open_any(&st, &h, &uri, &p, &caller, &ident, "project").await? {
+        Opened::Kairos(t, a) => (t, a),
+        Opened::Hackatime(r) => return Ok(r),
+    };
     if name.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "whats the name?"));
     }
     let hidden = hidden_for(&st, &t, &access).await?;
-    let rows = project_rows(&st, &t, &hidden, details_window(&p), Some(&[name])).await?;
-    rows.into_iter().next().map(Json).ok_or_else(|| err(StatusCode::NOT_FOUND, "found nuthin"))
+    let win = details_window(&p);
+    let only = [name];
+    let mut rows = project_rows(&st, &t, &hidden, win, Some(only.as_slice())).await?;
+    let ht = hackatime_side(&st, &h, &caller, &t).await?;
+    add_hackatime_rows(&st, t.user.id, &ht, win, Some(only.as_slice()), &mut rows).await?;
+    rows.into_iter().next().map(|r| Json(r).into_response()).ok_or_else(|| err(StatusCode::NOT_FOUND, "found nuthin"))
 }
 
 async fn projects_details(
     State(st): State<St>,
     h: HeaderMap,
     ext: Extensions,
+    uri: Uri,
     Path(ident): Path<String>,
     Query(q): Query<HashMap<String, String>>,
-) -> Res<Json<Value>> {
+) -> Res<Response> {
     let p = P(q);
     let caller = authenticate(&st, &h, &ext, &p).await?;
-    let (t, access) = open(&st, &caller, &ident, "projects_details").await?;
+    let (t, access) = match open_any(&st, &h, &uri, &p, &caller, &ident, "projects_details").await? {
+        Opened::Kairos(t, a) => (t, a),
+        Opened::Hackatime(r) => return Ok(r),
+    };
     let hidden = hidden_for(&st, &t, &access).await?;
     let names: Vec<String> = p.get("projects").map(csv).unwrap_or_default().into_iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
     let only = (!names.is_empty()).then_some(names.as_slice());
-    Ok(Json(json!({ "projects": project_rows(&st, &t, &hidden, details_window(&p), only).await? })))
+    let win = details_window(&p);
+    let mut rows = project_rows(&st, &t, &hidden, win, only).await?;
+    let ht = hackatime_side(&st, &h, &caller, &t).await?;
+    let status = add_hackatime_rows(&st, t.user.id, &ht, win, only, &mut rows).await?;
+    let mut body = json!({ "projects": rows });
+    if let Some(status) = status {
+        body["kairos"] = json!({ "hackatime": status.as_str() });
+    }
+    Ok(Json(body).into_response())
 }
 
 async fn heartbeat_spans(
     State(st): State<St>,
     h: HeaderMap,
     ext: Extensions,
+    uri: Uri,
     Path(ident): Path<String>,
     Query(q): Query<HashMap<String, String>>,
-) -> Res<Json<Value>> {
+) -> Res<Response> {
     let p = P(q);
     let caller = authenticate(&st, &h, &ext, &p).await?;
-    let (t, access) = open(&st, &caller, &ident, "heartbeats_spans").await?;
+    let (t, access) = match open_any(&st, &h, &uri, &p, &caller, &ident, "heartbeats_spans").await? {
+        Opened::Kairos(t, a) => (t, a),
+        Opened::Hackatime(r) => return Ok(r),
+    };
     // When someone was at work, to the second, is not for strangers, public profile or not.
     if !(access.owner || access.program) {
         return Err(err(StatusCode::FORBIDDEN, "spans are only shown to their owner and to programs"));
     }
     let start = strict(&p, "start_date")?.unwrap_or_else(|| years_ago(10));
     let end = strict(&p, "end_date")?.unwrap_or_else(next_midnight);
-    let projects = p.get("project").map(|s| vec![s.to_string()]).or_else(|| p.get("filter_by_project").map(csv));
-    let projects = canonical_filter(&st, t.user.id, projects).await?;
+    let named = p.get("project").map(|s| vec![s.to_string()]).or_else(|| p.get("filter_by_project").map(csv));
+    let projects = canonical_filter(&st, t.user.id, named.clone()).await?;
     let hidden = hidden_for(&st, &t, &access).await?;
     let spans = credited(&st, t.user.id, (start, end), projects.as_deref(), &hidden, |_| true).await?;
-    let list: Vec<Value> = intervals(&spans)
+    let mut iv = intervals(&spans);
+    let ht = hackatime_side(&st, &h, &caller, &t).await?;
+    let extra = add_unseen(&st, t.user.id, &ht, (start, end), named.as_deref(), &mut iv).await?;
+    let list: Vec<Value> = iv
         .into_iter()
         .map(|(s, e)| (s, e, (e - s).round() as i64))
         .filter(|(_, _, d)| *d > 0)
         .map(|(s, e, d)| json!({ "start_time": s, "end_time": e, "duration": d }))
         .collect();
-    Ok(Json(json!({ "spans": list })))
+    let mut body = json!({ "spans": list });
+    if let Some(split) = split_json(extra) {
+        body["kairos"] = split;
+    }
+    Ok(Json(body).into_response())
 }
 
 /// Public to everyone, private profiles included, like Hackatime's.
-async fn trust_factor(State(st): State<St>, h: HeaderMap, ext: Extensions, Path(ident): Path<String>) -> Res<Json<Value>> {
-    limits::check(&st, Bucket::Api, &limits::ip_key(limits::client_ip(&ext, &h, &st.config.trusted_proxies)))?;
-    let t = find(&st, &ident).await?.ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
-    Ok(Json(trust_json(&t.trust)))
+async fn trust_factor(
+    State(st): State<St>,
+    h: HeaderMap,
+    ext: Extensions,
+    uri: Uri,
+    Path(ident): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res<Response> {
+    let p = P(q);
+    let caller = authenticate(&st, &h, &ext, &p).await?;
+    match find(&st, &ident).await? {
+        Some(t) => Ok(Json(trust_json(&t.trust)).into_response()),
+        None if matches!(caller, Caller::Program(_)) && hackatime::slack_like(&ident) => pass(&st, &h, &uri, &p, &ident).await,
+        None => Err(err(StatusCode::NOT_FOUND, "User not found")),
+    }
 }
 
 async fn board(st: St, h: HeaderMap, ext: Extensions, q: HashMap<String, String>, period: Period) -> Res<Json<Value>> {

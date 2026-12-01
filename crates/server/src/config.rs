@@ -26,6 +26,8 @@ pub struct Config {
     /// Never logged or rendered.
     pub github_token: Option<String>,
     pub github_api: String,
+    /// Where program reads fetch the Hackatime time Kairos didn't see.
+    pub hackatime_url: String,
     pub self_delete: bool,
     /// iptoasn.com's combined table, unpacked. Without it uploads get no provider or country.
     pub ip2asn: Option<std::path::PathBuf>,
@@ -113,6 +115,11 @@ impl Config {
         if !github_api.starts_with("https://") && !loopback(&github_api) {
             bail!("KAIROS_GITHUB_API must use https");
         }
+        let hackatime_url = origin(&var("KAIROS_HACKATIME_URL").unwrap_or_else(|| "https://hackatime.hackclub.com".into()))
+            .context("KAIROS_HACKATIME_URL must be an https origin")?;
+        if !hackatime_url.starts_with("https://") && !loopback(&hackatime_url) {
+            bail!("KAIROS_HACKATIME_URL must use https");
+        }
         let self_delete = match var("KAIROS_SELF_DELETE").as_deref() {
             None | Some("0") => false,
             Some("1") => true,
@@ -138,6 +145,7 @@ impl Config {
             firefox_extension_url,
             github_token,
             github_api,
+            hackatime_url,
             self_delete,
             ip2asn,
             server_key,
@@ -310,6 +318,16 @@ mod tests {
         assert_eq!(c.github_api, "http://127.0.0.1:9000/graphql");
         assert!(cfg(&[db, mock, ("KAIROS_GITHUB_TOKEN", "two words")]).is_err());
         assert!(cfg(&[db, mock, ("KAIROS_GITHUB_API", "http://github.example.com/graphql")]).is_err());
+    }
+
+    #[test]
+    fn hackatime_is_https_unless_local() {
+        let db = ("DATABASE_URL", "postgres://x@localhost/x");
+        let mock = ("KAIROS_AUTH", "mock");
+        assert_eq!(cfg(&[db, mock]).unwrap().hackatime_url, "https://hackatime.hackclub.com");
+        assert_eq!(cfg(&[db, mock, ("KAIROS_HACKATIME_URL", "http://127.0.0.1:9001/")]).unwrap().hackatime_url, "http://127.0.0.1:9001");
+        assert!(cfg(&[db, mock, ("KAIROS_HACKATIME_URL", "http://hackatime.example.com")]).is_err());
+        assert!(cfg(&[db, mock, ("KAIROS_HACKATIME_URL", "https://hackatime.example.com/api")]).is_err());
     }
 
     #[test]
