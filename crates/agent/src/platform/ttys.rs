@@ -57,12 +57,15 @@ pub fn sessions<P: Procs>(p: &P, owner: u32) -> (Vec<(u64, Vec<u32>)>, bool) {
 
 /// The sessions under `owner`, and the device of every process in one.
 fn devices<P: Procs>(p: &P, owner: u32) -> (Vec<(u64, Vec<u32>)>, HashMap<u32, u64>) {
+    // A terminal started from a text console (Hyprland or sway run from a login) keeps that console, and so do its own
+    // helpers, like kitty's kittens. It's none of the terminal's windows.
+    let own = p.tty(owner);
     let mut on: HashMap<u32, Option<u64>> = HashMap::from([(owner, None)]);
     let mut out: Vec<(u64, Vec<u32>)> = Vec::new();
     for (pid, _) in p.tree().descendants(owner) {
         let inherited = p.tree().parent(pid).and_then(|parent| on.get(&parent).copied().flatten());
         let session = inherited.or_else(|| {
-            let tty = p.tty(pid)?;
+            let tty = p.tty(pid).filter(|t| Some(*t) != own)?;
             match out.iter_mut().find(|(t, _)| *t == tty) {
                 Some((_, tops)) => tops.push(pid),
                 None => out.push((tty, vec![pid])),
@@ -86,7 +89,8 @@ pub fn secs(t: SystemTime) -> Option<f64> {
 pub struct Learner {
     since: f64,
     times: HashMap<u64, f64>,
-    learned: HashMap<u64, (u32, u64)>,
+    /// Window -> the terminal, the device, and the lowest top process of the session learned on it.
+    learned: HashMap<u64, (u32, u64, u32)>,
 }
 
 impl Learner {
@@ -96,36 +100,43 @@ impl Learner {
         self.times.clear();
     }
 
-    /// One look at the terminal `owner` with `window` in front: its devices and their access times. `typed` is whether
-    /// a key was pressed since the last look, true where the system can't tell keys from other input.
-    pub fn poll(&mut self, owner: u32, window: u64, typed: bool, ttys: &[(u64, Option<f64>)]) {
+    /// One look at the terminal `owner` with `window` in front: its devices, each with the top processes of its session,
+    /// and their access times. `typed` is whether a key was pressed since the last look, true where the system can't
+    /// tell keys from other input.
+    pub fn poll(&mut self, owner: u32, window: u64, typed: bool, ttys: &[(u64, &[u32], Option<f64>)]) {
         let moved: Vec<u64> = ttys
             .iter()
-            .filter_map(|&(t, at)| {
+            .filter_map(|&(t, _, at)| {
                 let at = at?;
                 (at > *self.times.get(&t)? && at >= self.since + SETTLE).then_some(t)
             })
             .collect();
-        self.times = ttys.iter().filter_map(|&(t, at)| Some((t, at?))).collect();
-        self.learned.retain(|_, (o, t)| *o != owner || ttys.iter().any(|(d, _)| d == t));
+        self.times = ttys.iter().filter_map(|&(t, _, at)| Some((t, at?))).collect();
+        // Devices are handed out again once their session ends, so a device now running another session belongs to
+        // a new window, even when the window that learned it was in a terminal that has since quit.
+        self.learned.retain(|_, (o, t, lead)| match ttys.iter().find(|(d, ..)| d == t) {
+            Some((_, tops, _)) => tops.contains(lead),
+            None => *o != owner,
+        });
         if moved.len() > 1 {
             // A tab switch inside the window tells the programs in both tabs.
             self.learned.remove(&window);
             return;
         }
         let [tty] = moved[..] else { return };
-        let elsewhere = self.learned.iter().any(|(w, (_, t))| *w != window && *t == tty);
+        let elsewhere = self.learned.iter().any(|(w, (_, t, _))| *w != window && *t == tty);
         if !typed || window == 0 || elsewhere {
             return;
         }
+        let Some(&lead) = ttys.iter().find(|(d, ..)| *d == tty).and_then(|(_, tops, _)| tops.iter().min()) else { return };
         if self.learned.len() >= MAX_LEARNED {
             self.learned.clear();
         }
-        self.learned.insert(window, (owner, tty));
+        self.learned.insert(window, (owner, tty, lead));
     }
 
     pub fn shown(&self, owner: u32, window: u64) -> Option<u64> {
-        self.learned.get(&window).filter(|(o, _)| *o == owner).map(|&(_, t)| t)
+        self.learned.get(&window).filter(|(o, ..)| *o == owner).map(|&(_, t, _)| t)
     }
 }
 
@@ -179,7 +190,8 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
                 });
             }
             let Some((true, sessions, away)) = &seen else { return fg };
-            let ttys: Vec<(u64, Option<f64>)> = sessions.iter().map(|(t, _)| (*t, (hooks.atime)(*t))).collect();
+            let ttys: Vec<(u64, &[u32], Option<f64>)> =
+                sessions.iter().map(|(t, tops)| (*t, tops.as_slice(), (hooks.atime)(*t))).collect();
             let at = now();
             learner.poll(fg.pid, fg.window, (hooks.typed)(at - last), &ttys);
             last = at;
@@ -382,8 +394,12 @@ mod tests {
         assert_eq!(first.sessions, vec![51]);
     }
 
+    // The top processes of the sessions on T1 and T2.
+    const ON_T1: &[u32] = &[20];
+    const ON_T2: &[u32] = &[30];
+
     fn poll(l: &mut Learner, window: u64, typed: bool, t1: f64, t2: f64) {
-        l.poll(OWNER, window, typed, &[(T1, Some(t1)), (T2, Some(t2))]);
+        l.poll(OWNER, window, typed, &[(T1, ON_T1, Some(t1)), (T2, ON_T2, Some(t2))]);
     }
 
     #[test]
@@ -459,7 +475,7 @@ mod tests {
         l.front_changed(100.0);
         poll(&mut l, W1, true, 50.0, 60.0);
         poll(&mut l, W1, true, 105.0, 60.0);
-        l.poll(OWNER, W1, true, &[(T2, Some(60.0))]);
+        l.poll(OWNER, W1, true, &[(T2, ON_T2, Some(60.0))]);
         assert_eq!(l.shown(OWNER, W1), None);
 
         let mut l = Learner::default();
@@ -476,9 +492,51 @@ mod tests {
         poll(&mut l, W1, true, 50.0, 60.0);
         poll(&mut l, W1, true, 105.0, 60.0);
         l.front_changed(110.0);
-        l.poll(99, W2, true, &[(8001, Some(1.0)), (8002, Some(1.0))]);
+        l.poll(99, W2, true, &[(8001, &[80], Some(1.0)), (8002, &[81], Some(1.0))]);
         assert_eq!(l.shown(OWNER, W1), Some(T1));
         assert_eq!(l.shown(99, W1), None);
+        l.poll(99, W2, true, &[(T1, ON_T1, Some(105.0))]);
+        assert_eq!(l.shown(OWNER, W1), Some(T1), "the same tmux pane shown in a window of each terminal");
+    }
+
+    #[test]
+    fn a_device_handed_out_again_is_learned_by_its_new_window() {
+        let mut l = Learner::default();
+        l.front_changed(100.0);
+        poll(&mut l, W1, true, 50.0, 60.0);
+        poll(&mut l, W1, true, 105.0, 60.0);
+        assert_eq!(l.shown(OWNER, W1), Some(T1));
+
+        // That terminal quit and a new one (99) got T1 for its window, with a new shell (40) on it.
+        let new_terminal = |t1| [(T1, &[40][..], Some(t1)), (8002, &[81][..], Some(1.0))];
+        l.front_changed(110.0);
+        l.poll(99, W2, true, &new_terminal(105.0));
+        l.poll(99, W2, true, &new_terminal(120.0));
+        assert_eq!(l.shown(99, W2), Some(T1));
+
+        // Within one terminal: W2's session ended while the terminal was behind, and a new window got its device.
+        let mut l = Learner::default();
+        l.front_changed(100.0);
+        poll(&mut l, W2, true, 50.0, 60.0);
+        poll(&mut l, W2, true, 105.0, 60.0);
+        let new_window = |t1| [(T1, &[25][..], Some(t1)), (T2, ON_T2, Some(60.0))];
+        l.front_changed(110.0);
+        l.poll(OWNER, W1, true, &new_window(105.0));
+        l.poll(OWNER, W1, true, &new_window(120.0));
+        assert_eq!(l.shown(OWNER, W1), Some(T1));
+        assert_eq!(l.shown(OWNER, W2), None);
+    }
+
+    #[test]
+    fn the_device_a_terminal_was_started_from_is_none_of_its_windows() {
+        // kitty run from a text console keeps it, and so do its kittens (21, 22). The window's shell (30) has a pty.
+        let mut tree = Tree::default();
+        for (pid, parent) in [(21, OWNER), (22, OWNER), (30, OWNER), (31, 30)] {
+            tree.insert(pid, parent);
+        }
+        let ttys = HashMap::from([(OWNER, 7009), (21, 7009), (22, 7009), (30, T1), (31, T1)]);
+        let got = sessions(&Fake { tree, ttys, names: HashMap::new() }, OWNER);
+        assert_eq!(got, (vec![(T1, vec![30])], false));
     }
 
     static TIMES: std::sync::Mutex<[f64; 2]> = std::sync::Mutex::new([50.0, 60.0]);
