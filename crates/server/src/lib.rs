@@ -114,6 +114,7 @@ pub fn router(st: St) -> Router {
         .route("/me/live", get(live::stream))
         .route("/me/timezone", post(web::settings::browser_timezone))
         .route("/leaderboards", get(web::leaderboards::page))
+        .route("/docs", get(web::docs::page))
         .route("/extension", get(web::extension::page))
         .route("/@{username}", get(web::pages::profile))
         .route("/@{username}/p/{*project}", get(web::project::page))

@@ -290,6 +290,7 @@ async fn an_empty_server_renders_its_pages() {
     shots.ok("landing", &visitor.get("/").await);
     shots.ok("leaderboards-empty", &visitor.get("/leaderboards").await);
     shots.ok("extension-soon", &visitor.get("/extension").await);
+    shots.ok("docs", &visitor.get("/docs").await);
     shots.page("not-found-signed-out", StatusCode::NOT_FOUND, &visitor.get("/@nobody").await);
     let login = visitor.get("/auth/login?next=/me").await;
     shots.ok("mock-authorize", &visitor.get(&login.location()).await);

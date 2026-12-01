@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod device;
 pub mod export;
+pub mod docs;
 pub mod extension;
 pub mod leaderboards;
 pub mod pages;

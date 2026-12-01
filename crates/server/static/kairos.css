@@ -2176,3 +2176,47 @@ p code {
     font-size: 18px;
   }
 }
+
+.toc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin-top: 36px;
+  font-size: 15px;
+}
+
+.toc a {
+  color: var(--accent);
+}
+
+.doc {
+  max-width: 820px;
+}
+
+.doc h3 {
+  font-size: 21px;
+  margin: 36px 0 10px;
+}
+
+.doc h3 code {
+  font-size: .85em;
+  overflow-wrap: anywhere;
+}
+
+.doc li {
+  margin: 6px 0;
+}
+
+.doc li code,
+.doc td code {
+  background: var(--tint);
+  padding: 2px 6px;
+}
+
+.doc .table {
+  margin-top: 14px;
+}
+
+.doc .table td {
+  vertical-align: top;
+}

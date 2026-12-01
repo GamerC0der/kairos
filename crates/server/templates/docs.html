@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+
+{% block head %}
+  <div class="head">
+    <div>
+      <h1>Kairos for programs</h1>
+      <p class="sub">If your program reads hours from Hackatime, it can read them from Kairos the same way.</p>
+    </div>
+  </div>
+{% endblock %}
+
+{% block body %}
+  <nav class="toc" aria-label="On this page">
+    <a href="#start">Start</a><a href="#hackatime">Hackatime time</a><a href="#endpoints">Endpoints</a><a href="#categories">Categories</a><a href="#differences">Differences</a><a href="#limits">Limits</a>
+  </nav>
+
+  <section class="doc" id="start">
+    <h2>Start</h2>
+    <p>Kairos has the same API as Hackatime, so switching is mostly changing the base URL from <code>https://hackatime.hackclub.com/api/v1</code> to <code>{{ base.public_url }}/api/v1</code> and adding a key.</p>
+    <p>To get a key, message <a href="https://hackclub.slack.com/team/U07LKN2HXT3" rel="noopener noreferrer">Obay</a> on Slack. Send it in the <code>Authorization</code> header or as <code>?api_key=</code>, like you would with Hackatime.</p>
+    <pre>curl -H "Authorization: Bearer kp_..." \
+     {{ base.public_url }}/api/v1/users/U0123ABCD/stats</pre>
+  </section>
+
+  <section class="doc" id="hackatime">
+    <h2>Hackatime time</h2>
+    <p>Some people also code on a computer without Kairos, or used Hackatime before they installed Kairos. Kairos adds that Hackatime time to their total for you. When both tracked the same time, Kairos's time is used.</p>
+    <p>Say Maya codes for 3 hours at school with Kairos, and for 1 of those hours she's watching Claude Code work. Then she codes 2 more hours at home, where she only has Hackatime. Hackatime shows 5 hours. Kairos gives you 4: 2 from Kairos and 2 from Hackatime.</p>
+    <pre>curl -H "Authorization: Bearer kp_..." \
+     -H "Hackatime-Token: &lt;her Hackatime token&gt;" \
+     {{ base.public_url }}/api/v1/users/U0123ABCD/stats
+
+{ "data": { "total_seconds": 14400, "kairos": { "hackatime_seconds": 7200, "hackatime": "ok" } } }</pre>
+    <p>If someone's Hackatime profile is private, send their Hackatime token in the <code>Hackatime-Token</code> header, like above. It's an OAuth token with the <code>read</code> scope. Kairos only uses it for that request and doesn't keep it. You'll get a <code>401</code> if Hackatime rejects it, or a <code>403</code> if it belongs to someone else.</p>
+    <p>Kairos matches people by Slack id. You can also ask about someone who doesn't use Kairos at all: Kairos asks Hackatime and gives you its answer, so you can use Kairos for everyone in your program. If Hackatime is down, you'll get a <code>502</code>.</p>
+    <p>Projects stay separate. Kairos names a project after its git repo (<code>acme/app</code>) and Hackatime after its folder (<code>app</code>), so the same project can show up twice. If you ask for both, the time is still only counted once.</p>
+    <p>Hackatime's answers are cached for 5 minutes. <code>kairos.hackatime</code> tells you whether Hackatime's part came through:</p>
+    <table class="table">
+      <tr><td><code>ok</code></td><td>Hackatime's time is included</td></tr>
+      <tr><td><code>private</code></td><td>their profile is private and no token was sent</td></tr>
+      <tr><td><code>not_found</code></td><td>no Hackatime account has their Slack id</td></tr>
+      <tr><td><code>unreachable</code></td><td>Hackatime didn't answer, so it's Kairos time only</td></tr>
+      <tr><td><code>no_slack_id</code></td><td>their Kairos account has no Slack id</td></tr>
+      <tr><td><code>category_filter</code></td><td>you filtered by category, and Hackatime time has no categories</td></tr>
+    </table>
+  </section>
+
+  <section class="doc" id="endpoints">
+    <h2>Endpoints</h2>
+    <p><code>:user</code> is a Slack id, Kairos user id, Hack Club Auth id or username. Dates are UTC, like <code>2026-06-01</code> or <code>2026-06-01T14:00:00+02:00</code>. <code>end_date</code> is exclusive.</p>
+
+    <h3><code>GET /api/v1/users/:user/stats</code></h3>
+    <table class="table">
+      <tr><td><code>start_date</code>, <code>end_date</code></td><td>the window, all time by default</td></tr>
+      <tr><td><code>features</code></td><td><code>languages</code> (default), <code>projects</code>, or both</td></tr>
+      <tr><td><code>limit</code></td><td>top N of each list</td></tr>
+      <tr><td><code>filter_by_project</code></td><td>project names, comma separated</td></tr>
+      <tr><td><code>filter_by_category</code></td><td>categories, comma separated, with <code>total_seconds=true</code></td></tr>
+      <tr><td><code>total_seconds=true</code></td><td>just the total, plus <code>kairos</code> with the Hackatime part</td></tr>
+      <tr><td><code>no_ai_coding=true</code></td><td>leave out <code>ai coding</code></td></tr>
+    </table>
+    <pre>{
+  "data": {
+    "username": "Ada", "user_id": "42", "status": "ok",
+    "start": "2026-06-01T00:00:00Z", "end": "2026-06-08T00:00:00Z",
+    "total_seconds": 14820, "daily_average": 2117,
+    "human_readable_total": "4h 7m", "human_readable_daily_average": "35m 17s",
+    "languages": [{ "name": "Rust", "total_seconds": 9000, "text": "2h 30m", "percent": 60.73 }],
+    "projects": [{ "name": "acme/app", "total_seconds": 14820, "text": "4h 7m", "percent": 100.0 }],
+    "streak": 5,
+    "kairos": {
+      "focus_seconds": { "editing": 9000, "typing": 3000, "reading": 1200, "terminal": 1620 },
+      "categories": { "ai coding": 4200, "coding": 10620, "running tests": 0, "researching": 0 },
+      "agent_seconds": 21000,
+      "hackatime_seconds": 0, "hackatime": "ok"
+    }
+  },
+  "trust_factor": { "trust_level": "green", "trust_value": 2 }
+}</pre>
+    <p><code>streak</code> is days in a row with at least 15 minutes, in their timezone.</p>
+
+    <h3><code>GET /api/v1/users/:user/projects</code></h3>
+    <p>Project names from the last 30 days, or <code>since</code> to <code>until</code>: <code>{"projects": ["acme/app"]}</code>.</p>
+
+    <h3><code>GET /api/v1/users/:user/project/:name</code> and <code>/projects/details?projects=a,b</code></h3>
+    <p>One project, or several sorted by time. Last year by default. Terminal-only projects have 0 heartbeats.</p>
+    <pre>{ "name": "acme/app", "total_seconds": 14820, "languages": ["Rust", "Svelte"],
+  "repo_url": "https://github.com/acme/app", "total_heartbeats": 482,
+  "first_heartbeat": "2026-06-01T15:30:00Z", "last_heartbeat": "2026-06-06T18:45:00Z",
+  "hackatime_seconds": 0, "archived": false }</pre>
+
+    <h3><code>GET /api/v1/users/:user/heartbeats/spans</code></h3>
+    <p>Focus time as runs: <code>{"spans": [{"start_time": 1717689600.0, "end_time": 1717691820.5, "duration": 2220}]}</code>. Needs your key.</p>
+
+    <h3><code>GET /api/v1/users/:user/trust_factor</code></h3>
+    <p><code>{"trust_level": "blue", "trust_value": 0}</code></p>
+
+    <h3><code>GET /api/v1/users/lookup_slack_uid/:id</code> and <code>/lookup_email/:email</code></h3>
+    <p>A Slack id or email to a Kairos user id: <code>{"user_id": 42, "slack_uid": "U0123ABCD"}</code>. Needs your key.</p>
+
+    <h3><code>GET /api/v1/leaderboard</code>, <code>/leaderboard/daily</code>, <code>/leaderboard/weekly</code></h3>
+    <p>No key needed. Kairos time and public profiles only.</p>
+  </section>
+
+  <section class="doc" id="categories">
+    <h2>Categories</h2>
+    <table class="table">
+      <tr><td><code>ai coding</code></td><td>writing prompts, reading replies, Bridging time and Trips</td></tr>
+      <tr><td><code>coding</code></td><td>editing and terminal work</td></tr>
+      <tr><td><code>running tests</code></td><td>testing</td></tr>
+      <tr><td><code>researching</code></td><td>always 0, kept for Hackatime code</td></tr>
+    </table>
+  </section>
+
+  <section class="doc" id="differences">
+    <h2>Differences from Hackatime</h2>
+    <ul>
+      <li><code>username</code> in <code>/stats</code> is the display name.</li>
+      <li>Project <code>archived</code> is always <code>false</code>.</li>
+      <li>Dates have to be ISO 8601.</li>
+    </ul>
+  </section>
+
+  <section class="doc" id="limits">
+    <h2>Limits</h2>
+    <p>About 20 requests a second per key, bursts up to 400. Past that you get <code>429</code> with <code>Retry-After</code>. Errors look like <code>{"error": "..."}</code>.</p>
+  </section>
+{% endblock %}
