@@ -918,40 +918,59 @@ pub fn install(args: &[String]) -> Result<()> {
     let asked = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let oauth = crate::hackatime::Oauth::new().filter(|_| browser && needs_hackatime && asked);
     let pasted = oauth.is_none() && crate::hackatime::offer();
-    if take_wakatime {
+    let add_plugins = if take_wakatime {
         match crate::wakatime::take() {
-            Ok(_) => crate::editors::add_missing(),
-            Err(e) => println!("Could not point WakaTime editor plugins at Kairos ({e:#})."),
+            Ok(_) => true,
+            Err(e) => {
+                println!("Could not point WakaTime editor plugins at Kairos ({e:#}).");
+                false
+            }
         }
-    } else if pasted || oauth.is_some() {
-        crate::editors::add_missing();
+    } else {
+        pasted || oauth.is_some()
+    };
+
+    // Editor plugins go in while the person signs in: adding them can take minutes with nothing on screen, and the
+    // sign-in page shouldn't wait for that.
+    let plugins = add_plugins.then(|| thread::spawn(crate::editors::add_missing));
+    let kairos = dir.join(exe("kairos"));
+    let connected = connect_account(&data, config.as_deref(), oauth.as_ref(), server, sign_in, browser, &kairos);
+    if let Some(p) = plugins {
+        let _ = p.join();
     }
     // No editor plugin may ever bring wakatime-cli, and kairosd tries again by itself if this fails.
     let _ = kairos_core::wakatime_cli::install(&data);
+    if connected {
+        println!("All set, Kairos is tracking in the background.");
+    }
+    Ok(())
+}
 
-    let kairos = dir.join(exe("kairos"));
-    let signed_in = saved::load(&data);
+/// Connects this computer to a Kairos account unless it already is (and Hackatime with `oauth`), and says whether it
+/// got connected now.
+fn connect_account(data: &Path, config: Option<&Path>, oauth: Option<&crate::hackatime::Oauth>, server: Option<String>, sign_in: bool, browser: bool, kairos: &Path) -> bool {
+    let signed_in = saved::load(data);
     if let Some(a) = &signed_in {
         println!("Already signed in as {}.", a.username);
     }
     let connect = signed_in.is_none() && sign_in;
-    let hackatime = oauth.as_ref().zip(config.as_deref());
+    let hackatime = oauth.zip(config);
     if !(connect || hackatime.is_some()) {
         if signed_in.is_none() {
             println!("Run {} login when you are ready to connect your account.", kairos.display());
         }
-        return Ok(());
+        return false;
     }
     let server = server.unwrap_or_else(kairos_core::pairing::default_server);
     let end_on = signed_in.as_ref().map(|a| a.server.as_str()).or(sign_in.then_some(server.as_str()));
-    let t = account::Trip { server: end_on, connect, hackatime, data: &data, open: &account::open_browser, wait: account::WAIT };
+    let t = account::Trip { server: end_on, connect, hackatime, data, open: &account::open_browser, wait: account::WAIT };
     let done = if browser {
         match account::trip(&t) {
             Ok(d) => Some(d),
             Err(e) if e.is::<account::NoBrowser>() => None,
             Err(e) => {
                 println!("{}", account::retry_hint(&e));
-                return Ok(());
+                return false;
             }
         }
     } else {
@@ -965,23 +984,22 @@ pub fn install(args: &[String]) -> Result<()> {
                 Some(Err(e)) => hackatime_later(&format!("{e:#}")),
                 None => {}
             }
-            if connect {
-                println!("All set, Kairos is tracking in the background.");
-            }
+            connect
         }
         None => {
             if hackatime.is_some() {
                 hackatime_later("no browser could be opened");
             }
-            if connect {
-                match account::with_code(&server, &data) {
-                    Ok(_) => println!("All set, Kairos is tracking in the background."),
-                    Err(e) => println!("Could not finish signing in ({e:#}).\nRun {} login to try again.", kairos.display()),
+            connect
+                && match account::with_code(&server, data) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        println!("Could not finish signing in ({e:#}).\nRun {} login to try again.", kairos.display());
+                        false
+                    }
                 }
-            }
         }
     }
-    Ok(())
 }
 
 pub fn uninstall(args: &[String]) -> Result<()> {
