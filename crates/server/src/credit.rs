@@ -1,13 +1,13 @@
 //! The user row is locked for the day rebuild, so concurrent uploads from two devices of one user
 //! serialize there and each sees the other's committed spans.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use chrono::{DateTime, Days, NaiveDate, TimeZone};
 use chrono_tz::Tz;
-use kairos_core::credit::{agent_turns, Rule, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS};
-use kairos_core::event::Event;
+use kairos_core::credit::{agent_turns, filled_projects, unsettled_labels, Rule, FILL_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS};
+use kairos_core::event::{Event, Kind};
 use kairos_core::union;
 use serde_json::Value;
 use tokio_postgres::Transaction;
@@ -25,6 +25,10 @@ const SETTLE: f64 = 3600.0;
 const CONTEXT: f64 = 2.5 * 3600.0;
 // How far before the loaded events a turn's start and end are still read, to know which turns run at the edge.
 const AGENT_CONTEXT: f64 = 24.0 * 3600.0;
+// How far before the loaded events the edits that label a turn are still read (credit_v11): a turn running after the agent
+// cut started up to two TURN_MAX before it and took its project from a start one more TURN_MAX before that, and a turn is
+// labeled by the edits FILL before its prompt, which is up to TURN_MAX before the start.
+const EDIT_CONTEXT: f64 = 3.0 * TURN_MAX_SECS + FILL_SECS;
 /// Stored spans are split to at most this length so range queries can bound start_ts.
 pub const MAX_SPAN: f64 = 6.0 * 3600.0;
 
@@ -72,7 +76,10 @@ fn split(start: f64, end: f64) -> impl Iterator<Item = (f64, f64)> {
 /// Runs inside the upload transaction, which holds the device row lock.
 pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64) -> Result<()> {
     let tz = lock_user(tx, user_id).await?;
-    let cut = from - SETTLE;
+    // An event that names no project is labeled by its session's edits, which can arrive later (credit_v11), so the
+    // credit of an event whose turn or FILL window reaches `from` is stored again from where it begins.
+    let (label_cut, label_agent) = unsettled(tx, device_id, from).await?;
+    let cut = (from - SETTLE).min(label_cut);
     // An agent turn that runs at the cut is rewritten from its start (below), and where it ends depends on every event
     // up to TURN_MAX after it.
     let ctx = cut - CONTEXT.max(TURN_MAX_SECS);
@@ -81,8 +88,9 @@ pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64
             "(SELECT seq, body FROM events WHERE device_id = $1 AND ts < $2 AND kind = 'focus' ORDER BY ts DESC, seq DESC LIMIT 1)
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $4 AND ts < $2 AND kind IN ('pause', 'resume'))
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $3 AND ts < $2 AND kind IN ('agent_start', 'prompt', 'reply_done'))
+             UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $5 AND ts < $2 AND kind = 'agent_edit')
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $2)",
-            &[&device_id, &ctx, &(ctx - AGENT_CONTEXT), &(ctx - PAUSE_MAX_SECS)],
+            &[&device_id, &ctx, &(ctx - AGENT_CONTEXT), &(ctx - PAUSE_MAX_SECS), &(ctx - EDIT_CONTEXT)],
         )
         .await?;
     let mut rows: Vec<(i64, Value)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
@@ -102,7 +110,7 @@ pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64
     let turns: Vec<(Option<String>, (f64, f64))> = agent_turns(&events).into_iter().map(|(iv, project)| (project.map(str::to_string), iv)).collect();
     // A turn's agent time grows until it ends, which can be up to TURN_MAX after it started, so one that runs at the
     // cut is stored again from its start.
-    let agent_cut = turns.iter().filter(|(_, (s, e))| *s < cut && *e > cut).map(|(_, (s, _))| *s).fold(cut, f64::min);
+    let agent_cut = turns.iter().filter(|(_, (s, e))| *s < cut && *e > cut).map(|(_, (s, _))| *s).fold(cut, f64::min).min(label_agent);
     let mut runtime: HashMap<Option<String>, Vec<(f64, f64)>> = HashMap::new();
     for (project, iv) in turns {
         runtime.entry(project).or_default().push(iv);
@@ -117,7 +125,9 @@ pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64
         .filter(|p| p.end > p.start)
         .collect();
 
-    let mut hi = to.max(cut);
+    // A prompt's label can depend on edits after it, so the tool days reach every prompt loaded.
+    let last_prompt = events.iter().filter(|e| matches!(e.kind, Kind::Prompt { .. }) && e.ts.is_finite()).map(|e| e.ts).fold(f64::NEG_INFINITY, f64::max);
+    let mut hi = to.max(cut).max(last_prompt);
     for (table, cut) in [("spans", cut), ("agent_spans", agent_cut)] {
         let old: Option<f64> = tx
             .query_one(&format!("SELECT max(end_ts) FROM {table} WHERE device_id = $1 AND end_ts > $2"), &[&device_id, &cut])
@@ -150,6 +160,19 @@ pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64
 
     hi = credits.iter().chain(&agents).map(|p| p.end).fold(hi, f64::max);
     rebuild_days(tx, user_id, tz, local_day(tz, agent_cut), local_day(tz, hi)).await
+}
+
+/// credit_v11's labels of events before `from` that a batch starting there can still change: where credit they label begins
+/// and where the first agent_start among them is.
+async fn unsettled(tx: &Transaction<'_>, device_id: i64, from: f64) -> Result<(f64, f64)> {
+    let rows = tx
+        .query(
+            "SELECT body FROM events WHERE device_id = $1 AND ts >= $2 AND kind IN ('prompt', 'agent_start', 'reply_done', 'answered') ORDER BY seq",
+            &[&device_id, &(from - 2.0 * TURN_MAX_SECS)],
+        )
+        .await?;
+    let events: Vec<Event> = rows.into_iter().filter_map(|r| serde_json::from_value(r.get(0)).ok()).collect();
+    Ok(unsettled_labels(&events, from))
 }
 
 pub async fn lock_user(tx: &Transaction<'_>, user_id: i64) -> Result<Tz> {
@@ -328,23 +351,49 @@ fn tool_id(s: &str) -> bool {
 async fn rebuild_tools(tx: &Transaction<'_>, user_id: i64, tz: Tz, first: NaiveDate, last: NaiveDate) -> Result<()> {
     let (lo, hi) = (day_start(tz, first), day_start(tz, next_day(last)));
     // A copied session log (a fork, a moved or reopened thread, a second device) sends a prompt again with the same
-    // time, words and shape, and those rows stay in the chain. Each prompt counts once, as first sent.
+    // time, words and shape, and those rows stay in the chain. Each prompt counts once, as first sent. A prompt that names
+    // no project counts under the one its session's edits name (credit_v11), so the edits around it are read too.
     let rows = tx
         .query(
-            "SELECT DISTINCT ON (e.ts, e.body->>'words', e.body->'shape', e.body->>'harness')
-                    e.ts, e.body->>'harness', COALESCE(a.canonical, e.project, '') FROM events e JOIN devices d ON d.id = e.device_id
-             LEFT JOIN project_aliases a ON a.user_id = d.user_id AND a.alias = e.project
-             WHERE d.user_id = $1 AND e.kind = 'prompt' AND e.ts >= $2 AND e.ts < $3 AND e.body->>'harness' IS NOT NULL
-             ORDER BY e.ts, e.body->>'words', e.body->'shape', e.body->>'harness', e.device_id, e.seq",
-            &[&user_id, &lo, &hi],
+            "SELECT e.device_id, e.kind, e.ts, e.project, e.body FROM events e JOIN devices d ON d.id = e.device_id
+             WHERE d.user_id = $1 AND ((e.kind = 'prompt' AND e.ts >= $2 AND e.ts < $4) OR (e.kind = 'agent_edit' AND e.ts >= $3 AND e.ts < $4))
+             ORDER BY e.device_id, e.seq",
+            &[&user_id, &lo, &(lo - FILL_SECS), &(hi + TURN_MAX_SECS)],
         )
         .await?;
+    let aliases: HashMap<String, String> =
+        tx.query("SELECT alias, canonical FROM project_aliases WHERE user_id = $1", &[&user_id]).await?.iter().map(|r| (r.get(0), r.get(1))).collect();
     let mut counts: BTreeMap<(NaiveDate, String, String), i32> = BTreeMap::new();
-    for r in &rows {
-        let (ts, harness, project): (f64, String, String) = (r.get(0), r.get(1), r.get(2));
-        let day = local_day(tz, ts);
-        if tool_id(&harness) && day >= first && day <= last {
-            *counts.entry((day, project, harness)).or_default() += 1;
+    let mut seen: HashSet<(u64, Option<String>, String, String)> = HashSet::new();
+    for device in rows.chunk_by(|a, b| a.get::<_, i64>(0) == b.get::<_, i64>(0)) {
+        let bodies: Vec<Value> = device.iter().map(|r| r.get(4)).collect();
+        let mut parsed: Vec<Event> = Vec::new();
+        let at: Vec<Option<usize>> = bodies
+            .iter()
+            .map(|b| {
+                let e = serde_json::from_value(b.clone()).ok()?;
+                parsed.push(e);
+                Some(parsed.len() - 1)
+            })
+            .collect();
+        let filled = filled_projects(&parsed);
+        for ((r, body), at) in device.iter().zip(&bodies).zip(&at) {
+            let ts: f64 = r.get(2);
+            let Some(harness) = body.get("harness").and_then(Value::as_str).filter(|_| r.get::<_, String>(1) == "prompt") else { continue };
+            let column: Option<String> = r.get(3);
+            let project = match (column, *at) {
+                (Some(p), _) => p,
+                (None, Some(i)) if parsed[i].project.is_none() => filled[i].unwrap_or_default().to_string(),
+                _ => String::new(),
+            };
+            let key = (ts.to_bits(), body.get("words").map(Value::to_string), body.get("shape").map(Value::to_string).unwrap_or_default(), harness.to_string());
+            if !seen.insert(key) {
+                continue;
+            }
+            let day = local_day(tz, ts);
+            if ts >= lo && ts < hi && tool_id(harness) && day >= first && day <= last {
+                *counts.entry((day, aliases.get(&project).cloned().unwrap_or(project), harness.to_string())).or_default() += 1;
+            }
         }
     }
     let mut list: Vec<(NaiveDate, String, String, i32)> = counts.into_iter().map(|((d, p, h), n)| (d, p, h, n)).collect();
@@ -444,6 +493,13 @@ mod tests {
             assert!(secs + BRIDGE_MAX_SECS <= SETTLE, "{name} {secs} and bridging reach back further than the settle window {SETTLE}");
         }
         assert_eq!(v6.turn_max_secs, TURN_MAX_SECS, "the server cuts agent turns with TURN_MAX_SECS");
+        assert!(FILL_SECS <= TURN_MAX_SECS, "a label reads the edits around its turn's prompt, which the server loads TURN_MAX_SECS after it");
+        // A label (credit_v11) is read from the edits FILL before its turn's prompt, which is up to TURN_MAX before the event it
+        // labels; a reply is read until read_expiry after it, an answer reaches back to its question.
+        let loaded = CONTEXT.max(TURN_MAX_SECS) + EDIT_CONTEXT;
+        assert!(v6.read_expiry_secs + TURN_MAX_SECS + FILL_SECS <= loaded, "credit at the cut is labeled by edits up to {} s before it, the server loads {loaded} s", v6.read_expiry_secs + TURN_MAX_SECS + FILL_SECS);
+        assert!(4.0 * TURN_MAX_SECS + FILL_SECS <= loaded, "an agent turn at the agent cut is labeled by edits up to {} s before the cut, the server loads {loaded} s", 4.0 * TURN_MAX_SECS + FILL_SECS);
+        assert!(4.0 * TURN_MAX_SECS <= CONTEXT.max(TURN_MAX_SECS) + AGENT_CONTEXT, "and by prompts up to {} s before it", 4.0 * TURN_MAX_SECS);
         // A turn running after the agent cut started up to two TURN_MAX before the cut, and took its project from a start
         // up to one more TURN_MAX before that; the server reads them from AGENT_CONTEXT before its context, which is
         // itself at least TURN_MAX before the cut.

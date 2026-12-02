@@ -1,8 +1,7 @@
 use kairos_core::credit::{
     agent_runtime, agent_turns, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
-    credit_v9, credit_v9_with, credit_v10,
-    total_credit_secs,
-    unattributed_ai_secs, Credit, CreditClass, Rule, V6Params, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
+    credit_v9, credit_v9_with, credit_v10, credit_v11, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
+    V6Params, FILL_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
 use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, GENESIS};
 use kairos_core::project::{normalize_remote, origin_url};
@@ -697,7 +696,7 @@ fn pinned_v10_events() -> Vec<Event> {
 fn stored_credit_is_pinned_to_the_revision() {
     let events = pinned_v10_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (10, "a9682483b71c6ca5c1553b32ff5fa33ad5033a9d5aa2e54e2e98f73e08377088".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (11, "a9682483b71c6ca5c1553b32ff5fa33ad5033a9d5aa2e54e2e98f73e08377088".to_string()), "{out}");
 }
 
 fn secs_in(credits: &[Credit], class: CreditClass, lo: f64, hi: f64) -> f64 {
@@ -723,7 +722,7 @@ fn v9_is_the_live_rule() {
     assert_eq!(Rule::V8.name(), "credit_v8");
     assert_eq!(Rule::parse("v9"), Some(Rule::V9));
     assert_eq!(Rule::V9.name(), "credit_v9");
-    assert_eq!(Rule::CURRENT, Rule::V10);
+    assert_eq!(Rule::CURRENT, Rule::V11);
     let events = vec![focus(0.0, Class::Editor, Some("o/r")), present(60.0), present(120.0)];
     assert_eq!(Rule::V6.apply(&events), credit_v6(&events));
     assert_eq!(credit_v6_with(&events, &V6Params::default()), credit_v6(&events));
@@ -1654,4 +1653,124 @@ fn v10_one_reply_is_read_for_at_most_twenty_minutes() {
     assert_eq!(Rule::parse("v10"), Some(Rule::V10));
     assert_eq!(Rule::V10.name(), "credit_v10");
     assert_eq!(Rule::V10.apply(&events), credit_v10(&events));
+}
+
+fn prompt_in(ts: f64, session: &str, project: Option<&str>) -> Event {
+    ev(ts, project, Kind::Prompt { words: 20, pasted: false, model: None, session: session.into(), shape: None, version: None, via: None, permissions: None, text_hash: None })
+}
+
+fn edit_in(ts: f64, session: &str, project: Option<&str>) -> Event {
+    ev(ts, project, Kind::AgentEdit { session: session.into(), path: "src/main.rs".into(), added: 3, removed: 1 })
+}
+
+fn start_in(ts: f64, session: &str, project: Option<&str>) -> Event {
+    ev(ts, project, Kind::AgentStart { session: session.into() })
+}
+
+// An agent terminal in front for ten minutes with input every second, a prompt at 100 and the reply at 200 that is read
+// until 346, all from a folder that is no project, and the edits `edits` between them.
+fn from_a_parent_folder(edits: &[(f64, &str)]) -> Vec<Event> {
+    let mut events = vec![focus(0.0, Class::AgentTerminal, None), prompt_in(100.0, "s", None), start_in(105.0, "s", None), reply_of(200.0, "s", None, 100)];
+    events.extend((1..=10).map(|m| present_with(60.0 * f64::from(m), &"f".repeat(15))));
+    events.extend(edits.iter().map(|&(ts, project)| edit_in(ts, "s", Some(project))));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    events
+}
+
+#[test]
+fn v11_an_agent_started_in_a_parent_folder_gets_the_repo_it_edits() {
+    let events = from_a_parent_folder(&[(150.0, "ada/snake"), (160.0, "ada/snake")]);
+    let (old, new) = (credit_v10(&events), credit_v11(&events));
+    let (typing, reading) = (secs_by(&old, CreditClass::Typing, None), secs_by(&old, CreditClass::Reading, None));
+    assert!(typing > 0.0 && reading > 0.0, "{old:?}");
+    assert_eq!((secs_by(&new, CreditClass::Typing, Some("ada/snake")), secs_by(&new, CreditClass::Reading, Some("ada/snake"))), (typing, reading), "{new:?}");
+    assert_eq!((secs_by(&new, CreditClass::Typing, None), secs_by(&new, CreditClass::Reading, None)), (0.0, 0.0));
+    assert_eq!(total_credit_secs(&old), total_credit_secs(&new));
+    assert_eq!(agent_turns(&events), vec![((105.0, 200.0), Some("ada/snake"))]);
+    assert_eq!(filled_projects(&events).iter().filter(|p| **p == Some("ada/snake")).count(), 5, "the prompt, agent_start and reply_done, and the two edits");
+    assert_eq!(Rule::parse("v11"), Some(Rule::V11));
+    assert_eq!(Rule::V11.name(), "credit_v11");
+    assert_eq!(Rule::V11.apply(&events), new);
+}
+
+#[test]
+fn v11_a_turn_that_edits_two_repos_stays_blank() {
+    let events = from_a_parent_folder(&[(150.0, "ada/snake"), (160.0, "ada/pong")]);
+    assert_eq!(credit_v11(&events), credit_v10(&events));
+    assert_eq!(agent_turns(&events), vec![((105.0, 200.0), None)]);
+    let agent = |e: &Event| e.kind.session().is_some() && !matches!(e.kind, Kind::AgentEdit { .. });
+    assert!(events.iter().zip(filled_projects(&events)).filter(|(e, _)| agent(e)).all(|(_, p)| p.is_none()));
+}
+
+#[test]
+fn v11_an_event_with_a_project_keeps_it() {
+    let mut events = from_a_parent_folder(&[(150.0, "ada/snake")]);
+    for e in events.iter_mut().filter(|e| e.kind.session().is_some() && !matches!(e.kind, Kind::AgentEdit { .. })) {
+        e.project = Some("ada/other".into());
+    }
+    assert_eq!(credit_v11(&events), credit_v10(&events));
+    assert_eq!(agent_turns(&events), vec![((105.0, 200.0), Some("ada/other"))]);
+}
+
+#[test]
+fn v11_a_turn_with_no_edits_between_turns_in_one_repo_gets_that_repo() {
+    let events = vec![
+        prompt_in(100.0, "s", None),
+        edit_in(150.0, "s", Some("ada/snake")),
+        reply_of(200.0, "s", None, 10),
+        prompt_in(1000.0, "s", None),
+        start_in(1005.0, "s", None),
+        reply_of(1100.0, "s", None, 10),
+        prompt_in(2000.0, "s", None),
+        edit_in(2050.0, "s", Some("ada/snake")),
+        prompt_in(3000.0, "t", None),
+    ];
+    let snake = Some("ada/snake");
+    assert_eq!(filled_projects(&events), vec![snake, snake, snake, snake, snake, snake, snake, snake, None], "the other session has no edits");
+}
+
+#[test]
+fn v11_edits_further_away_than_fill_secs_do_not_count() {
+    let h = 3600.0;
+    assert_eq!(FILL_SECS, 4.0 * h);
+    let near = |ts: f64| filled_projects(&[prompt_in(10.0 * h, "s", None), edit_in(ts, "s", Some("ada/snake"))])[0] == Some("ada/snake");
+    assert!(near(10.0 * h + 3.9 * h), "inside the turn");
+    assert!(!near(10.0 * h + 5.0 * h));
+    assert!(near(10.0 * h - 3.9 * h), "before the prompt, in the same session");
+    assert!(!near(10.0 * h - 4.1 * h));
+    // A turn ends at the session's next prompt, so the first turn here has no edit of its own and looks around it.
+    let events = [prompt_in(0.0, "s", None), prompt_in(100.0, "s", None), edit_in(150.0, "s", Some("ada/snake")), prompt_in(5.0 * h, "s", None)];
+    assert_eq!(filled_projects(&events), vec![Some("ada/snake"), Some("ada/snake"), Some("ada/snake"), None]);
+    // An edit in the turn decides, even when the session's edits around it name others.
+    let events = [prompt_in(h, "s", None), edit_in(h + 1.0, "s", Some("ada/snake")), edit_in(2.0 * h, "s", Some("ada/pong"))];
+    assert_eq!(filled_projects(&events)[0], None, "two repos edited within the turn");
+    let events = [prompt_in(h, "s", None), prompt_in(h + 100.0, "s", None), edit_in(h + 150.0, "s", Some("ada/snake")), edit_in(2.0 * h, "s", Some("ada/pong"))];
+    assert_eq!(filled_projects(&events)[0], None, "the first turn has no edit of its own, and the session's edits name two repos");
+    assert_eq!(filled_projects(&events)[1], None);
+}
+
+#[test]
+fn v11_edits_outside_any_project_are_ignored() {
+    let events = [prompt_in(100.0, "s", None), edit_in(150.0, "s", None), edit_in(160.0, "s", Some("ada/snake"))];
+    assert_eq!(filled_projects(&events)[0], Some("ada/snake"));
+    assert_eq!(filled_projects(&[prompt_in(100.0, "s", None), edit_in(150.0, "s", None)])[0], None);
+}
+
+// A late event can change a turn's label while the turn is open or while the FILL_SECS around its prompt reach it.
+#[test]
+fn v11_says_which_labels_a_late_event_can_change() {
+    let h = 3600.0;
+    let events = [
+        prompt_in(0.0, "s", None),
+        prompt_in(h, "s", None),
+        start_in(h + 5.0, "s", None),
+        prompt_in(9.0 * h, "s", Some("ada/named")),
+        prompt_in(20.0 * h, "t", None),
+        prompt_in(20.5 * h, "t", None),
+    ];
+    let reach = 1800.0;
+    let (credit, agent) = unsettled_labels(&events, 5.0 * h);
+    assert_eq!((credit, agent), (h - reach, h + 5.0), "an edit at 5h is within FILL_SECS of the prompt at h, but not of the one at 0, which ended at h");
+    assert_eq!(unsettled_labels(&events, 6.0 * h).0, f64::INFINITY, "everything before is settled, and the named prompt has a project");
+    assert_eq!(unsettled_labels(&events, 20.25 * h).0, 20.0 * h - reach, "a turn open at the new events");
 }

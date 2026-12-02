@@ -63,6 +63,8 @@ pub struct Profile {
     pub long_pauses: bool,
     pub hostile: bool,
     pub wild: bool,
+    /// Agents started in a folder that is no project: most sessions' events name none, and their edits name the repos.
+    pub parent_folder: bool,
 }
 
 impl Profile {
@@ -76,6 +78,7 @@ impl Profile {
         long_pauses: false,
         hostile: false,
         wild: false,
+        parent_folder: false,
     };
 }
 
@@ -99,6 +102,8 @@ const AGENTISH: [Class; 3] = [Class::AgentTerminal, Class::Editor, Class::AgentA
 struct Session {
     id: String,
     project: Option<&'static str>,
+    /// What the session's edits name.
+    repo: Option<&'static str>,
     harness: Option<&'static str>,
     reply_at: Option<f64>,
     started: f64,
@@ -236,6 +241,15 @@ impl Gen<'_> {
         }
         let crash = self.p.crashed_turns && self.rng.chance(0.08);
         self.sessions[i].reply_at = Some(if crash { f64::MAX } else { ts + dur });
+        if self.p.parent_folder && self.rng.chance(0.6) {
+            for _ in 0..self.rng.below(4) {
+                let at = ts + self.rng.range(1.0, dur.max(2.0));
+                let project = if self.rng.chance(0.85) { self.sessions[i].repo } else { Some(self.rng.pick(&PROJECTS)) };
+                let path = format!("src/g{}.rs", self.rng.below(3));
+                let id = self.sessions[i].id.clone();
+                self.push(at, project, harness, Kind::AgentEdit { session: id, path, added: 3, removed: 1 });
+            }
+        }
     }
 
     fn reply(&mut self, i: usize, at: f64) {
@@ -271,6 +285,7 @@ impl Gen<'_> {
 
     fn file_save(&mut self, i: usize) {
         let project = self.sessions[i].project;
+        let repo = self.sessions[i].repo;
         let n = self.rng.below(3) + 1;
         let paths: Vec<String> = (0..n).map(|k| format!("src/f{}.rs", self.rng.below(3) + k)).collect();
         let ts = self.whole();
@@ -282,7 +297,7 @@ impl Gen<'_> {
                 if self.rng.chance(0.8) {
                     let at = ts + self.rng.range(-30.0, 30.0);
                     let (added, removed) = (self.rng.below(30) as u32, self.rng.below(10) as u32);
-                    self.push(at, project, harness, Kind::AgentEdit { session: id.clone(), path, added, removed });
+                    self.push(at, repo, harness, Kind::AgentEdit { session: id.clone(), path, added, removed });
                 }
             }
         }
@@ -424,12 +439,13 @@ impl Gen<'_> {
 
 pub fn generate(rng: &mut Rng, p: Profile) -> Vec<Event> {
     let sessions = (0..rng.below(3) + 1)
-        .map(|k| Session {
-            id: format!("s{}", k + 1),
-            project: if rng.chance(0.9) { Some(rng.pick(&PROJECTS)) } else { None },
-            harness: rng.pick(&HARNESSES),
-            reply_at: None,
-            started: 0.0,
+        .map(|k| {
+            let mut project = if rng.chance(0.9) { Some(rng.pick(&PROJECTS)) } else { None };
+            let repo = project;
+            if p.parent_folder && rng.chance(0.8) {
+                project = None;
+            }
+            Session { id: format!("s{}", k + 1), project, repo, harness: rng.pick(&HARNESSES), reply_at: None, started: 0.0 }
         })
         .collect();
     let mut g = Gen { rng, p, t: BASE + 3600.0, out: Vec::new(), sessions };

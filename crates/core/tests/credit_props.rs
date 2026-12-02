@@ -31,7 +31,9 @@ const FULL: Profile = Profile {
     long_pauses: true,
     hostile: false,
     wild: false,
+    parent_folder: false,
 };
+const PARENT: Profile = Profile { parent_folder: true, ..FULL };
 const HOSTILE: Profile = Profile { hostile: true, ..FULL };
 const WILD: Profile = Profile { hostile: true, wild: true, ..FULL };
 const RULES: [Rule; 3] = [Rule::V6, Rule::V7, Rule::V8];
@@ -784,6 +786,64 @@ fn testing_labels_and_exclusion_counts_do_not_change_credit() {
             more.sort_by(|a, b| a.ts.total_cmp(&b.ts));
             if base != run(&more)? {
                 return Err(format!("testing labels or exclusion counts changed the credit:\n{}", describe(&more)));
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+}
+
+// credit_v11 is credit_v10 with labels: same seconds in the same classes, and a credit's project only ever goes from none
+// to a name.
+fn only_labels_differ(old: &[Credit], new: &[Credit]) -> Result<(), String> {
+    use CreditClass::*;
+    for class in [Typing, Reading, Editing, Terminal, Testing, WebAgent, Docs, Bridge, Trip] {
+        let (a, b) = (by_project(old, class), by_project(new, class));
+        let all = |m: &HashMap<Option<String>, Vec<Iv>>| norm(m.values().flatten().copied().collect());
+        let (ia, ib) = (all(&a), all(&b));
+        if measure(&minus(&ia, &ib)) + measure(&minus(&ib, &ia)) > TOL {
+            return Err(format!("{} seconds changed: only in credit_v10 {:.3} s, only in credit_v11 {:.3} s", class.as_str(), measure(&minus(&ia, &ib)), measure(&minus(&ib, &ia))));
+        }
+        let none = a.get(&None).cloned().unwrap_or_default();
+        for (project, got) in &b {
+            let was = a.get(project).cloned().unwrap_or_default();
+            let allowed = if project.is_some() { norm([was, none.clone()].concat()) } else { was };
+            inside(&format!("credit_v11 {}", class.as_str()), project, got, &allowed)?;
+        }
+        for (project, was) in a.iter().filter(|(p, _)| p.is_some()) {
+            inside(&format!("credit_v10 {}", class.as_str()), project, was, b.get(project).map_or(&[][..], |v| v.as_slice()))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn credit_v11_only_names_projects_credit_v10_left_blank() {
+    let mut named = 0.0;
+    for p in [PARENT, Profile { hostile: true, ..PARENT }, FULL] {
+        let r = run_cases("v11_labels", 300, 400, p, |ev, _| {
+            let (old, new) = (run(ev, Rule::V10)?, run(ev, Rule::V11)?);
+            only_labels_differ(&old, &new)?;
+            named += measure(&norm(new.iter().filter(|c| c.project.is_some()).map(|c| (c.start, c.end)).collect())) - measure(&norm(old.iter().filter(|c| c.project.is_some()).map(|c| (c.start, c.end)).collect()));
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+    assert!(named > 0.0, "no case had credit that credit_v11 named");
+}
+
+#[test]
+fn credit_v11_never_panics_or_hangs() {
+    for p in [PARENT, Profile { hostile: true, ..PARENT }, Profile { hostile: true, wild: true, ..PARENT }] {
+        let r = run_cases("v11_never_panics", 300, 400, p, |ev, _| {
+            for c in run(ev, Rule::V11)? {
+                if !(c.start.is_finite() && c.end.is_finite() && c.end > c.start) {
+                    return Err(format!("bad credit {c:?}"));
+                }
             }
             Ok(())
         });

@@ -3,14 +3,14 @@ mod common;
 mod propgen;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{upload, user_id, TestApp};
-use kairos_core::credit::{agent_turns, Rule};
+use kairos_core::credit::{agent_turns, filled_projects, Rule};
 use kairos_core::event::{Class, Event, Kind, GENESIS, VERSION};
 use kairos_core::union;
-use kairos_server::credit::rebuild_user;
+use kairos_server::credit::{local_day, rebuild_user};
 use propgen::{generate, measure, minus, norm, run_cases_from, Iv, Profile, Rng, BASE};
 use serde_json::Value;
 
@@ -31,6 +31,7 @@ const REALISTIC: Profile = Profile {
     long_pauses: false,
     hostile: false,
     wild: false,
+    parent_folder: false,
 };
 
 fn sealed(es: &[Event], prev: &mut String) -> Vec<Value> {
@@ -111,6 +112,35 @@ async fn days(app: &TestApp, user: i64, with_agents: bool) -> Vec<Row> {
         *keyed.entry((r.get(0), r.get(1), r.get(2))).or_default() += r.get::<_, f64>(3);
     }
     keyed.into_iter().enumerate().map(|(i, ((d, p, c), s))| (i as f64, i as f64 + s, Some(format!("{d} {p}")), c)).collect()
+}
+
+type ToolDays = BTreeMap<(String, String, String), i64>;
+
+async fn tool_days(app: &TestApp, user: i64) -> ToolDays {
+    let c = app.st.pool.get().await.unwrap();
+    let rows = c.query("SELECT day::text, project, harness, prompts FROM user_tool_days WHERE user_id = $1", &[&user]).await.unwrap();
+    rows.iter().map(|r| ((r.get(0), r.get(1), r.get(2)), i64::from(r.get::<_, i32>(3)))).collect()
+}
+
+// Each prompt counts once, as first sent, under the project the rule labels it with.
+async fn reference_tool_days(app: &TestApp, user: i64, devices: &[(i64, Vec<Event>)]) -> ToolDays {
+    let c = app.st.pool.get().await.unwrap();
+    let zone: String = c.query_one("SELECT timezone FROM users WHERE id = $1", &[&user]).await.unwrap().get(0);
+    let tz: chrono_tz::Tz = zone.parse().unwrap();
+    let mut order: Vec<&(i64, Vec<Event>)> = devices.iter().collect();
+    order.sort_by_key(|d| d.0);
+    let mut seen = HashSet::new();
+    let mut out = ToolDays::new();
+    for (_, events) in order {
+        for (e, label) in events.iter().zip(filled_projects(events)) {
+            let (Kind::Prompt { words, shape, .. }, Some(harness)) = (&e.kind, e.harness.as_deref()) else { continue };
+            let key = (e.ts.to_bits(), *words, serde_json::to_string(shape).unwrap(), harness.to_string());
+            if seen.insert(key) {
+                *out.entry((local_day(tz, e.ts).to_string(), label.unwrap_or("").to_string(), harness.to_string())).or_default() += 1;
+            }
+        }
+    }
+    out
 }
 
 fn reference(events: &[Event]) -> (Vec<Row>, Vec<Row>) {
@@ -207,12 +237,20 @@ async fn case(app: &TestApp, events: &[Event], seed: u64, two: bool, with_agents
 async fn matches_full_rebuild(app: &TestApp, user: i64, devices: &[(i64, Vec<Event>)], with_agents: bool) -> Result<(), String> {
     let (spans, agents, live_days) = (stored(app, user, "spans").await, stored(app, user, "agent_spans").await, days(app, user, with_agents).await);
     stored_vs_reference(with_agents, "the incremental recompute", &spans, &agents, devices)?;
+    let (live_tools, expected_tools) = (tool_days(app, user).await, reference_tool_days(app, user, devices).await);
+    if live_tools != expected_tools {
+        return Err(format!("user_tool_days after the uploads {live_tools:?} are not what the rule gives all the events {expected_tools:?}"));
+    }
 
     rebuild_user(&app.st.pool, user).await.map_err(|e| format!("rebuild failed: {e:#}"))?;
     let (rspans, ragents, rdays) = (stored(app, user, "spans").await, stored(app, user, "agent_spans").await, days(app, user, with_agents).await);
     stored_vs_reference(with_agents, "the full rebuild", &rspans, &ragents, devices)?;
     if let Some(d) = diff("user_days", "the incremental recompute", &live_days, "the full rebuild", &rdays) {
         return Err(d);
+    }
+    let rebuilt_tools = tool_days(app, user).await;
+    if live_tools != rebuilt_tools {
+        return Err(format!("user_tool_days after the uploads {live_tools:?} differ from a full rebuild's {rebuilt_tools:?}"));
     }
 
     for (table, rows) in [("spans", &rspans), ("agent_spans", &ragents)].into_iter().filter(|t| with_agents || t.0 == "spans") {
@@ -447,4 +485,134 @@ fn agent_time_stays_with_the_turns_start_when_its_reply_names_another_project() 
     if let Err(e) = result {
         panic!("{e}");
     }
+}
+
+// An agent started in a folder that is no project (home, ~/Projects) names none on its prompts, agent_starts and replies, and
+// its edits name the repos it works in. Prompts and replies at `prompts` and `replies`, edits as (time, project), all in
+// session s1 and seconds after t0.
+fn parent_folder_log(prompts: &[f64], edits: &[(f64, &str)], replies: &[f64]) -> Vec<Event> {
+    let t0 = BASE + 3600.0;
+    let at = |ts: f64, project: Option<&str>, kind: Kind| {
+        let mut e = Event::new(t0 + ts, project.map(str::to_string), kind);
+        e.harness = Some("claude-code".into());
+        e
+    };
+    let present = |ts: f64| Event::new(t0 + ts, None, Kind::Present { input: None, keys: None, injected: None });
+    let mut events = vec![Event::new(t0, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None })];
+    for &p in prompts {
+        events.push(at(p, None, Kind::Prompt { words: 30, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None }));
+        events.push(at(p + 5.0, None, Kind::AgentStart { session: "s1".into() }));
+        events.extend([present(p - 60.0), present(p)]);
+    }
+    for &r in replies {
+        events.push(at(r, None, Kind::ReplyDone { session: "s1".into(), reply_words: 100, tools: 2, files_changed: 1, model: None }));
+        events.extend([present(r + 60.0), present(r + 120.0), present(r + 180.0)]);
+    }
+    for &(ts, project) in edits {
+        events.push(at(ts, Some(project), Kind::AgentEdit { session: "s1".into(), path: "src/main.rs".into(), added: 3, removed: 1 }));
+    }
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    events
+}
+
+async fn in_pieces(app: &TestApp, events: &[Event], cuts: &[usize]) -> Result<i64, String> {
+    let (user, tokens, ids) = account(app, "UTC", 1).await;
+    let mut prev = GENESIS.to_string();
+    let mut from = 0;
+    for &to in cuts.iter().chain([&events.len()]) {
+        if to > from {
+            let up = upload(app, &tokens[0], sealed(&events[from..to], &mut prev)).await;
+            if up.status != axum::http::StatusCode::OK {
+                return Err(format!("upload of events {from}..{to} refused: {} {}", up.status, up.body));
+            }
+            from = to;
+        }
+    }
+    matches_full_rebuild(app, user, &[(ids[0], events.to_vec())], true).await?;
+    Ok(user)
+}
+
+fn secs_of(rows: &[Row], class: &str, project: Option<&str>) -> f64 {
+    rows.iter().filter(|r| r.3 == class && r.2.as_deref() == project).map(|r| r.1 - r.0).sum()
+}
+
+// Uploaded in two pieces cut at each event, and in pieces of one event, what is stored is what one rebuild stores, and the
+// prompts count under `projects` ("" for none).
+fn at_every_boundary(events: Vec<Event>, projects: &[(&str, i64)]) {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let app = RefCell::new(rt.block_on(TestApp::new()));
+    let mut all: Vec<Vec<usize>> = (1..events.len()).map(|k| vec![k]).collect();
+    all.push((1..events.len()).collect());
+    for (n, cuts) in all.iter().enumerate() {
+        if n > 0 && n % CASES_PER_APP == 0 {
+            let old = app.replace(rt.block_on(TestApp::new()));
+            rt.block_on(old.finish());
+        }
+        let result = rt.block_on(async {
+            let user = in_pieces(&app.borrow(), &events, cuts).await?;
+            let mut by_project: BTreeMap<String, i64> = BTreeMap::new();
+            for ((_, project, _), n) in tool_days(&app.borrow(), user).await {
+                *by_project.entry(project).or_default() += n;
+            }
+            let want: BTreeMap<String, i64> = projects.iter().map(|&(p, n)| (p.to_string(), n)).collect();
+            if by_project != want {
+                return Err(format!("prompts were counted under {by_project:?}, not {want:?}"));
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            panic!("uploaded cut at {cuts:?} of {} events: {e}", events.len());
+        }
+    }
+    rt.block_on(app.into_inner().finish());
+}
+
+#[test]
+fn incremental_equals_full_for_an_agent_started_in_a_parent_folder() {
+    let events = parent_folder_log(&[100.0, 1500.0], &[(200.0, "ada/snake"), (230.0, "ada/snake")], &[400.0, 1700.0]);
+    let (credits, runtime) = reference(&events);
+    assert!(secs_of(&credits, "typing", Some("ada/snake")) > 0.0 && secs_of(&credits, "reading", Some("ada/snake")) > 0.0, "{credits:?}");
+    assert_eq!((secs_of(&credits, "typing", None), secs_of(&credits, "reading", None)), (0.0, 0.0));
+    assert!(runtime.iter().all(|r| r.2.as_deref() == Some("ada/snake")) && !runtime.is_empty(), "{runtime:?}");
+    at_every_boundary(events, &[("ada/snake", 2)]);
+}
+
+// The edit that names the repo comes 3.8 hours after the prompt, in an upload of its own, long after the credit it names.
+#[test]
+fn incremental_equals_full_when_the_edit_that_names_the_project_arrives_hours_after_the_prompt() {
+    let h = 3600.0;
+    let events = parent_folder_log(&[100.0, 5.0 * h], &[(100.0 + 3.8 * h, "ada/snake"), (5.0 * h + 200.0, "ada/pong")], &[400.0, 5.0 * h + 300.0]);
+    let (credits, runtime) = reference(&events);
+    assert!(secs_of(&credits, "typing", Some("ada/snake")) > 0.0 && secs_of(&credits, "typing", Some("ada/pong")) > 0.0, "{credits:?}");
+    assert_eq!(runtime.iter().map(|r| r.2.as_deref()).collect::<Vec<_>>(), vec![Some("ada/snake"), Some("ada/pong")]);
+    at_every_boundary(events, &[("ada/pong", 1), ("ada/snake", 1)]);
+}
+
+#[test]
+fn incremental_equals_full_for_a_turn_that_touches_two_repos() {
+    let events = parent_folder_log(&[100.0, 2000.0], &[(150.0, "ada/snake"), (170.0, "ada/pong"), (2100.0, "ada/snake")], &[400.0, 2200.0]);
+    let (credits, runtime) = reference(&events);
+    assert!(secs_of(&credits, "typing", None) > 0.0 && secs_of(&credits, "typing", Some("ada/snake")) > 0.0, "the first turn stays blank, the second is snake: {credits:?}");
+    assert_eq!(runtime.iter().map(|r| r.2.as_deref()).collect::<Vec<_>>(), vec![None, Some("ada/snake")]);
+    at_every_boundary(events, &[("", 1), ("ada/snake", 1)]);
+}
+
+// Turns with no edits of their own take the repo the session's edits within four hours name, or stay blank when there is none.
+#[test]
+fn incremental_equals_full_for_a_turn_with_no_edits() {
+    let h = 3600.0;
+    let events = parent_folder_log(&[100.0, 1500.0, 3000.0, 6.0 * h], &[(150.0, "ada/snake")], &[400.0, 1700.0, 3200.0, 6.0 * h + 200.0]);
+    let (credits, _) = reference(&events);
+    assert!(secs_of(&credits, "typing", None) > 0.0 && secs_of(&credits, "typing", Some("ada/snake")) > 0.0, "{credits:?}");
+    at_every_boundary(events, &[("", 1), ("ada/snake", 3)]);
+}
+
+#[test]
+fn incremental_equals_full_for_agents_started_in_a_parent_folder() {
+    check("parent_folder", 40, Profile { parent_folder: true, long_turns: true, ..REALISTIC }, false, true);
+}
+
+#[test]
+fn incremental_equals_full_on_two_devices_for_agents_started_in_a_parent_folder() {
+    check("parent_folder_two_devices", 20, Profile { parent_folder: true, ..REALISTIC }, true, true);
 }

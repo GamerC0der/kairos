@@ -48,6 +48,9 @@ pub const BRIDGE_WAIT_SECS: f64 = 30.0;
 pub const TYPED_HERE_SECS: f64 = 5.0;
 /// credit_v10 reads one reply for at most this long: a 4,100-word reply at READ_WPM plus THINK_SECS.
 pub const READ_MAX_SECS: f64 = 1200.0;
+/// credit_v11 labels an agent event that names no project with the one its session's edits prove: when the turn's own
+/// edits don't, the session's edits this long before or after the turn's prompt. At most TURN_MAX_SECS.
+pub const FILL_SECS: f64 = 4.0 * 3600.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,7 +84,7 @@ impl CreditClass {
 
 /// Bump it whenever the live rule (`Rule::CURRENT`), `agent_turns` or the server's span and day building would store something different (a test
 /// pins the output): a server rebuilds every user stored under an older revision when it starts.
-pub const REVISION: i32 = 10;
+pub const REVISION: i32 = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -94,10 +97,11 @@ pub enum Rule {
     V8,
     V9,
     V10,
+    V11,
 }
 
 impl Rule {
-    pub const CURRENT: Rule = Rule::V10;
+    pub const CURRENT: Rule = Rule::V11;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -110,6 +114,7 @@ impl Rule {
             Rule::V8 => "credit_v8",
             Rule::V9 => "credit_v9",
             Rule::V10 => "credit_v10",
+            Rule::V11 => "credit_v11",
         }
     }
 
@@ -124,6 +129,7 @@ impl Rule {
             "v8" => Some(Rule::V8),
             "v9" => Some(Rule::V9),
             "v10" => Some(Rule::V10),
+            "v11" => Some(Rule::V11),
             _ => None,
         }
     }
@@ -139,6 +145,7 @@ impl Rule {
             Rule::V8 => credit_v8(events),
             Rule::V9 => credit_v9(events),
             Rule::V10 => credit_v10(events),
+            Rule::V11 => credit_v11(events),
         }
     }
 }
@@ -260,7 +267,7 @@ pub fn credit_v6(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v6_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, false, false, false, false)
+    credit_with(events, params, false, false, false, false, false)
 }
 
 /// credit_v6 made causal, so credit at a time depends only on events shortly after it and a bounded time before: a turn
@@ -272,7 +279,7 @@ pub fn credit_v7(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v7_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, false, false, false)
+    credit_with(events, params, true, false, false, false, false)
 }
 
 /// credit_v7 with what proves the person edited by hand while an agent runs taken from their editor: a file it saved (the
@@ -287,7 +294,7 @@ pub fn credit_v8(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v8_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, false, false)
+    credit_with(events, params, true, true, false, false, false)
 }
 
 /// credit_v8 where an agent app window that shows many projects fits the prompts typed in it: one whose log says the person
@@ -298,7 +305,7 @@ pub fn credit_v9(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v9_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, false)
+    credit_with(events, params, true, true, true, false, false)
 }
 
 /// credit_v9 where watching the agent work earns nothing in a terminal or test window either: while a turn runs in the
@@ -309,12 +316,26 @@ pub fn credit_v10(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v10_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true)
+    credit_with(events, params, true, true, true, true, false)
 }
 
-fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool) -> Vec<Credit> {
+/// credit_v10 with the typing, answering and reading of an agent event that names no project labeled with the one its
+/// session's edits prove (see `filled_projects`). A label only: every interval and class is credit_v10's, and what decides
+/// seconds (which windows fit, the gating, bridging) still goes by the event's own project, so a credit's project goes
+/// from none to a name and nothing more.
+pub fn credit_v11(events: &[Event]) -> Vec<Credit> {
+    credit_v11_with(events, &V6Params::default())
+}
+
+pub fn credit_v11_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
+    credit_with(events, params, true, true, true, true, true)
+}
+
+fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool) -> Vec<Credit> {
     let mut ev: Vec<&Event> = events.iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let labels = if v11 { fills(&ev) } else { ev.iter().map(|e| e.project.as_deref()).collect() };
+    let filled = ev.iter().zip(&labels).any(|(e, l)| e.project.as_deref() != *l);
     let mut focus = focuses(&ev);
     if v8 {
         focus = refocus(&focus, &editor_marks(ev.iter().map(|e| (e.ts, e.project.as_deref(), &e.kind))));
@@ -328,21 +349,74 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     let evidence = if v8 { editor_evidence(&ev, &turns, params) } else { edit_evidence(&ev, &turns, params, v7) };
     let v5 = presence_credits(&focus, &presence, class_v5);
     let of = |class: CreditClass| -> Vec<Credit> { v5.iter().filter(|c| c.class == class).cloned().collect() };
-    let resolved = resolve(vec![
-        typing_credits_v6(&ev, &spans, &input, &typed, params, v7),
-        answered_credits(&ev, &spans, &presence, &typed, params, v7),
-        editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7),
-        waited(of(CreditClass::Terminal), &turns, &input, v10),
-        waited(of(CreditClass::Testing), &turns, &input, v10),
-        reading_credits_v6(&ev, &spans, &presence, &typed, params, v7, v10),
-    ]);
+    let (typing, typing_l) = by_own_and_label(typing_credits_v6(&ev, &labels, &spans, &input, &typed, params, v7), filled);
+    let (answers, answers_l) = by_own_and_label(answered_credits(&ev, &labels, &spans, &presence, &typed, params, v7), filled);
+    let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &spans, &presence, &typed, params, v7, v10), filled);
+    let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7);
+    let terminal = waited(of(CreditClass::Terminal), &turns, &input, v10);
+    let testing = waited(of(CreditClass::Testing), &turns, &input, v10);
     let pauses = pause_windows(&ev, v7);
-    let credited = without(resolved, &pauses);
-    if v8 {
+    // The same seconds as `credited`: which credit owns a second never depends on its project.
+    let labeled = filled.then(|| {
+        without(resolve(vec![typing_l, answers_l, editing.clone(), terminal.clone(), testing.clone(), reading_l]), &pauses)
+    });
+    let credited = without(resolve(vec![typing, answers, editing, terminal, testing, reading]), &pauses);
+    let out = if v8 {
         bridged(credited, &spans, &pauses, &input, &turns, &evidence, params.edit_evidence_secs)
     } else {
         credited
+    };
+    match labeled {
+        Some(labeled) => relabel(out, &labeled),
+        None => out,
     }
+}
+
+type Labeled<'a> = Vec<(Credit, Option<&'a str>)>;
+
+/// Credits as the rule decides them, and (when some event was filled) the same credits with each one's label as its
+/// project.
+fn by_own_and_label(list: Labeled, filled: bool) -> (Vec<Credit>, Vec<Credit>) {
+    if !filled {
+        return (list.into_iter().map(|c| c.0).collect(), Vec::new());
+    }
+    let labeled = list.iter().map(|(c, l)| Credit { project: l.map(str::to_string), ..c.clone() }).collect();
+    (list.into_iter().map(|c| c.0).collect(), labeled)
+}
+
+/// Typing and reading credits that name no project take the project `labeled` (the credits before bridging, labeled)
+/// gives the same seconds.
+fn relabel(credits: Vec<Credit>, labeled: &[Credit]) -> Vec<Credit> {
+    let named: Vec<&Credit> = labeled.iter().filter(|c| c.project.is_some() && matches!(c.class, CreditClass::Typing | CreditClass::Reading)).collect();
+    let mut out: Vec<Credit> = Vec::with_capacity(credits.len());
+    for c in credits {
+        if c.project.is_some() || !matches!(c.class, CreditClass::Typing | CreditClass::Reading) {
+            out.push(c);
+            continue;
+        }
+        let mut cur = c.start;
+        for n in named[named.partition_point(|n| n.end <= c.start)..].iter().take_while(|n| n.start < c.end).filter(|n| n.class == c.class) {
+            let (start, end) = (n.start.max(cur), n.end.min(c.end));
+            if start > cur {
+                out.push(Credit { start: cur, end: start, ..c.clone() });
+            }
+            if end > start {
+                out.push(Credit { start, end, project: n.project.clone(), class: c.class });
+                cur = end;
+            }
+        }
+        if c.end > cur {
+            out.push(Credit { start: cur, ..c });
+        }
+    }
+    let mut merged: Vec<Credit> = Vec::with_capacity(out.len());
+    for c in out {
+        match merged.last_mut() {
+            Some(l) if l.project == c.project && l.class == c.class && c.start - l.end < EPS => l.end = l.end.max(c.end),
+            _ => merged.push(c),
+        }
+    }
+    merged
 }
 
 /// credit_v10: the seconds of `list` while a turn runs in their project and the person's last input is more than
@@ -631,10 +705,10 @@ fn latest(list: &[Interval], budget: f64) -> Vec<Interval> {
     out
 }
 
-fn typing_credits_v6(ev: &[&Event], spans: &[Span], base: &[Interval], typed: &Typed, params: &V6Params, v7: bool) -> Vec<Credit> {
+fn typing_credits_v6<'a>(ev: &[&Event], labels: &[Option<&'a str>], spans: &[Span], base: &[Interval], typed: &Typed, params: &V6Params, v7: bool) -> Labeled<'a> {
     let mut last: HashMap<&str, f64> = HashMap::new();
     let mut out = Vec::new();
-    for e in ev {
+    for (i, e) in ev.iter().enumerate() {
         let Kind::Prompt { session, words, pasted, .. } = &e.kind else { continue };
         let previous = last.insert(session, e.ts);
         if *words < MIN_PROMPT_WORDS {
@@ -644,16 +718,16 @@ fn typing_credits_v6(ev: &[&Event], spans: &[Span], base: &[Interval], typed: &T
         let lo = (e.ts - params.lookback_secs).max(previous.unwrap_or(f64::MIN));
         let seconds = in_front(spans, base, e.project.as_deref(), typed_app(typed, e), lo, e.ts, v7);
         for (start, end) in latest(&seconds, 60.0 * count as f64 / params.type_wpm) {
-            out.push(Credit { start, end, project: e.project.clone(), class: CreditClass::Typing });
+            out.push((Credit { start, end, project: e.project.clone(), class: CreditClass::Typing }, labels[i]));
         }
     }
     out
 }
 
-fn answered_credits(ev: &[&Event], spans: &[Span], presence: &[Interval], typed: &Typed, params: &V6Params, v7: bool) -> Vec<Credit> {
+fn answered_credits<'a>(ev: &[&Event], labels: &[Option<&'a str>], spans: &[Span], presence: &[Interval], typed: &Typed, params: &V6Params, v7: bool) -> Labeled<'a> {
     let mut app_of: HashMap<&str, Option<App>> = HashMap::new();
     let mut out = Vec::new();
-    for e in ev {
+    for (i, e) in ev.iter().enumerate() {
         if let Kind::Prompt { session, .. } = &e.kind {
             app_of.insert(session, typed_app(typed, e));
         }
@@ -665,7 +739,7 @@ fn answered_credits(ev: &[&Event], spans: &[Span], presence: &[Interval], typed:
         let app = app_of.get(session.as_str()).copied().flatten();
         let seconds = in_front(spans, presence, e.project.as_deref(), app, asked.max(e.ts - params.answer_window_secs), e.ts, v7);
         for (start, end) in latest(&seconds, budget.min(params.answer_max_secs)) {
-            out.push(Credit { start, end, project: e.project.clone(), class: CreditClass::Reading });
+            out.push((Credit { start, end, project: e.project.clone(), class: CreditClass::Reading }, labels[i]));
         }
     }
     out
@@ -677,31 +751,34 @@ struct Reply<'a> {
     until: f64,
     budget: f64,
     project: Option<&'a str>,
+    label: Option<&'a str>,
     app: Option<App>,
 }
 
-fn replies<'a>(ev: &[&'a Event], typed: &Typed, params: &V6Params, v7: bool, v10: bool) -> Vec<Reply<'a>> {
+type Pending<'a> = (f64, usize, Option<&'a str>, Option<&'a str>, Option<App>);
+
+fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, params: &V6Params, v7: bool, v10: bool) -> Vec<Reply<'a>> {
     let cap = if v10 { READ_MAX_SECS } else { f64::INFINITY };
-    let mut pending: HashMap<&'a str, (f64, usize, Option<&'a str>, Option<App>)> = HashMap::new();
+    let mut pending: HashMap<&'a str, Pending<'a>> = HashMap::new();
     let mut app_of: HashMap<&'a str, Option<App>> = HashMap::new();
     let mut out = Vec::new();
-    let mut close = |session: &'a str, (from, reply_words, project, app): (f64, usize, Option<&'a str>, Option<App>), until: f64| {
+    let mut close = |session: &'a str, (from, reply_words, project, label, app): Pending<'a>, until: f64| {
         let until = until.min(from + params.read_expiry_secs);
-        out.push(Reply { session, from, until, budget: (60.0 * reply_words as f64 / READ_WPM + params.think_secs).min(cap), project, app });
+        out.push(Reply { session, from, until, budget: (60.0 * reply_words as f64 / READ_WPM + params.think_secs).min(cap), project, label, app });
     };
-    for e in ev {
+    for (i, e) in ev.iter().enumerate() {
         match &e.kind {
             Kind::ReplyDone { session, reply_words, .. } => {
                 let app = app_of.get(session.as_str()).copied().flatten();
-                if let Some(old) = pending.insert(session, (e.ts, *reply_words, e.project.as_deref(), app)) {
+                if let Some(old) = pending.insert(session, (e.ts, *reply_words, e.project.as_deref(), labels[i], app)) {
                     close(session, old, e.ts);
                 }
             }
             Kind::Prompt { session, .. } => {
                 app_of.insert(session, typed_app(typed, e));
-                if let Some((from, words, project, app)) = pending.remove(session.as_str()) {
+                if let Some((from, words, project, label, app)) = pending.remove(session.as_str()) {
                     let project = if v7 { project } else { project.or(e.project.as_deref()) };
-                    close(session, (from, words, project, app), e.ts);
+                    close(session, (from, words, project, if v7 { label } else { project }, app), e.ts);
                 }
             }
             _ => {}
@@ -717,8 +794,17 @@ fn replies<'a>(ev: &[&'a Event], typed: &Typed, params: &V6Params, v7: bool, v10
 // Each second goes to one reply. A reply's budget is spent only by seconds a work window showing its project was in
 // front, so time elsewhere pauses it. Where several want a second, the one whose project the agent window in front
 // shows comes first, then the oldest.
-fn reading_credits_v6(ev: &[&Event], spans: &[Span], presence: &[Interval], typed: &Typed, params: &V6Params, v7: bool, v10: bool) -> Vec<Credit> {
-    let replies = replies(ev, typed, params, v7, v10);
+fn reading_credits_v6<'a>(
+    ev: &[&'a Event],
+    labels: &[Option<&'a str>],
+    spans: &[Span],
+    presence: &[Interval],
+    typed: &Typed,
+    params: &V6Params,
+    v7: bool,
+    v10: bool,
+) -> Labeled<'a> {
+    let replies = replies(ev, labels, typed, params, v7, v10);
     let mut left: Vec<f64> = replies.iter().map(|r| r.budget).collect();
     let mut next = 0;
     let mut live: Vec<usize> = Vec::new();
@@ -747,7 +833,8 @@ fn reading_credits_v6(ev: &[&Event], spans: &[Span], presence: &[Interval], type
                         break;
                     };
                     let take = left[i].min(stop - at);
-                    out.push(Credit { start: at, end: at + take, project: replies[i].project.map(str::to_string), class: CreditClass::Reading });
+                    let credit = Credit { start: at, end: at + take, project: replies[i].project.map(str::to_string), class: CreditClass::Reading };
+                    out.push((credit, replies[i].label));
                     left[i] -= take;
                     at += take;
                 }
@@ -770,7 +857,8 @@ struct Running<'a> {
 // prompt is what starts those.
 fn running_turns<'a>(ev: &[&'a Event], params: &V6Params, v7: bool) -> Vec<Running<'a>> {
     if v7 {
-        return turns_v7(ev, prompt_or_start, params.turn_max_secs);
+        let own: Vec<Option<&str>> = ev.iter().map(|e| e.project.as_deref()).collect();
+        return turns_v7(ev, &own, prompt_or_start, params.turn_max_secs);
     }
     let mut open: HashMap<&str, Running> = HashMap::new();
     let mut out = Vec::new();
@@ -812,8 +900,8 @@ fn agent_start(kind: &Kind) -> Option<&str> {
 // v7's turns, in pieces: each start (prompt or agent_start, as `starts` says) runs until the session's next start, its
 // reply_done or `turn_max` after it, whichever comes first. So whether a turn runs at a time depends only on the
 // `turn_max` before it. A project or harness counts from the start that names it, and later starts without one keep
-// it while that start is less than `turn_max` old.
-fn turns_v7<'a>(ev: &[&'a Event], starts: fn(&Kind) -> Option<&str>, turn_max: f64) -> Vec<Running<'a>> {
+// it while that start is less than `turn_max` old. `projects` are the starts' projects, one per event.
+fn turns_v7<'a>(ev: &[&'a Event], projects: &[Option<&'a str>], starts: fn(&Kind) -> Option<&str>, turn_max: f64) -> Vec<Running<'a>> {
     struct Open<'a> {
         from: f64,
         project: Option<(&'a str, f64)>,
@@ -822,7 +910,7 @@ fn turns_v7<'a>(ev: &[&'a Event], starts: fn(&Kind) -> Option<&str>, turn_max: f
     let close = |o: &Open<'a>, at: f64| Running { from: o.from, until: at.min(o.from + turn_max), project: o.project.map(|p| p.0), harness: o.harness.map(|h| h.0) };
     let mut open: HashMap<&str, Open> = HashMap::new();
     let mut out = Vec::new();
-    for e in ev {
+    for (i, e) in ev.iter().enumerate() {
         if let Kind::ReplyDone { session, .. } = &e.kind {
             if let Some(o) = open.remove(session.as_str()) {
                 out.push(close(&o, e.ts));
@@ -832,7 +920,7 @@ fn turns_v7<'a>(ev: &[&'a Event], starts: fn(&Kind) -> Option<&str>, turn_max: f
             let named = |now: Option<&'a str>, before: Option<(&'a str, f64)>| now.map(|x| (x, e.ts)).or(before.filter(|b| e.ts < b.1 + turn_max));
             let next = Open {
                 from: e.ts,
-                project: named(e.project.as_deref(), last.as_ref().and_then(|o| o.project)),
+                project: named(projects[i], last.as_ref().and_then(|o| o.project)),
                 harness: named(e.harness.as_deref(), last.as_ref().and_then(|o| o.harness)),
             };
             out.extend(last.map(|o| close(&o, e.ts)));
@@ -1027,12 +1115,134 @@ pub fn unattributed_ai_secs(events: &[Event]) -> f64 {
     total_secs(&union(iv.collect()))
 }
 
+/// Each event's project the way credit_v11 labels it, in the order of `events`: its own, or for a prompt, agent_start,
+/// reply_done or answered with a session and no project, the project its session's agent_edit events prove.
+///
+/// An agent started in a folder that is no project (home, a projects folder) works in repos inside it, and only its
+/// edits name them. The event's turn runs from its session's latest prompt at or before it (the event itself when it is
+/// a prompt, or when that prompt is TURN_MAX_SECS or more back) to the session's next prompt, at most TURN_MAX_SECS. If
+/// all the turn's edits that name a project name the same one, that is the project. Else, when none of the turn's edits
+/// names one, the single project all the session's edits within FILL_SECS of the turn's prompt name. An event with a
+/// project keeps it.
+pub fn filled_projects(events: &[Event]) -> Vec<Option<&str>> {
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by(|&a, &b| events[a].ts.total_cmp(&events[b].ts));
+    let ev: Vec<&Event> = order.iter().map(|&i| &events[i]).collect();
+    let mut out = vec![None; events.len()];
+    for (label, &i) in fills(&ev).into_iter().zip(&order) {
+        out[i] = label;
+    }
+    out
+}
+
+/// The earliest times credit_v11's labels of events before `from` can still change when events at or after `from` arrive:
+/// (the earliest second of credit they label, the earliest agent_start among them), infinity when none can. `events` need
+/// hold only the prompts, replies, answers and agent_starts from 2 * TURN_MAX_SECS before `from` on.
+pub fn unsettled_labels(events: &[Event], from: f64) -> (f64, f64) {
+    let mut ev: Vec<&Event> = events.iter().collect();
+    ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let logs = session_logs(&ev);
+    let params = V6Params::default();
+    let reach = params.lookback_secs.max(params.answer_window_secs);
+    let (mut credit, mut agent) = (f64::INFINITY, f64::INFINITY);
+    for (i, e) in ev.iter().enumerate() {
+        let Some(session) = fillable(&e.kind).filter(|_| e.project.is_none() && e.ts < from) else { continue };
+        let Some((first, end)) = logs.get(session).and_then(|log| turn_of(&ev, log, i)) else { continue };
+        if ev[first].ts + FILL_SECS >= from || end > from {
+            if matches!(e.kind, Kind::AgentStart { .. }) {
+                agent = agent.min(e.ts);
+            } else {
+                credit = credit.min(e.ts - reach);
+            }
+        }
+    }
+    (credit, agent)
+}
+
+/// A session's prompts and edits, as indices into the events sorted by time.
+#[derive(Default)]
+struct SessionLog {
+    prompts: Vec<usize>,
+    edits: Vec<usize>,
+}
+
+fn session_logs<'a>(ev: &[&'a Event]) -> HashMap<&'a str, SessionLog> {
+    let mut logs: HashMap<&str, SessionLog> = HashMap::new();
+    for (i, e) in ev.iter().enumerate() {
+        match &e.kind {
+            Kind::Prompt { session, .. } => logs.entry(session).or_default().prompts.push(i),
+            Kind::AgentEdit { session, .. } if e.ts.is_finite() => logs.entry(session).or_default().edits.push(i),
+            _ => {}
+        }
+    }
+    logs
+}
+
+fn fillable(kind: &Kind) -> Option<&str> {
+    match kind {
+        Kind::Prompt { session, .. } | Kind::AgentStart { session } | Kind::ReplyDone { session, .. } | Kind::Answered { session, .. } => Some(session),
+        _ => None,
+    }
+}
+
+/// The index of the prompt that opens event `i`'s turn and the time the turn ends (see `filled_projects`).
+fn turn_of(ev: &[&Event], log: &SessionLog, i: usize) -> Option<(usize, f64)> {
+    let ts = ev[i].ts;
+    if !ts.is_finite() {
+        return None;
+    }
+    let first = match &ev[i].kind {
+        Kind::Prompt { .. } => i,
+        _ => log.prompts[..log.prompts.partition_point(|&p| p < i)].last().copied().filter(|&p| ts - ev[p].ts < TURN_MAX_SECS).unwrap_or(i),
+    };
+    let from = ev[first].ts;
+    let next = log.prompts[log.prompts.partition_point(|&p| p <= first)..].first().map_or(f64::INFINITY, |&p| ev[p].ts);
+    Some((first, next.min(from + TURN_MAX_SECS)))
+}
+
+/// The one project the session's edits from `lo` while `inside` name, or none when they name none or several.
+fn edited<'a>(ev: &[&'a Event], log: &SessionLog, lo: f64, inside: impl Fn(f64) -> bool) -> (Option<&'a str>, bool) {
+    let (mut one, mut many) = (None, false);
+    for &k in log.edits[log.edits.partition_point(|&k| ev[k].ts < lo)..].iter().take_while(|&&k| inside(ev[k].ts)) {
+        match (one, ev[k].project.as_deref()) {
+            (_, None) => {}
+            (None, name) => one = name,
+            (Some(a), Some(b)) => many |= a != b,
+        }
+    }
+    (one, many)
+}
+
+fn fills<'a>(ev: &[&'a Event]) -> Vec<Option<&'a str>> {
+    let mut out: Vec<Option<&str>> = ev.iter().map(|e| e.project.as_deref()).collect();
+    let logs = session_logs(ev);
+    let mut turns: HashMap<(&str, usize), Option<&str>> = HashMap::new();
+    for (i, e) in ev.iter().enumerate() {
+        let Some(session) = fillable(&e.kind).filter(|_| e.project.is_none()) else { continue };
+        let Some(log) = logs.get(session).filter(|log| !log.edits.is_empty()) else { continue };
+        let Some((first, end)) = turn_of(ev, log, i) else { continue };
+        out[i] = *turns.entry((session, first)).or_insert_with(|| {
+            let from = ev[first].ts;
+            match edited(ev, log, from, |t| t < end) {
+                (_, true) => None,
+                (Some(p), _) => Some(p),
+                (None, _) => match edited(ev, log, from - FILL_SECS, |t| t <= from + FILL_SECS) {
+                    (Some(p), false) => Some(p),
+                    _ => None,
+                },
+            }
+        });
+    }
+    out
+}
+
 pub fn agent_runtime(events: &[Event]) -> Vec<Interval> {
     union(agent_turns(events).into_iter().map(|t| t.0).collect())
 }
 
 /// The pieces of agent_runtime with their projects: credit_v7's turns, started by agent_start only, each in the
-/// project its start names or keeps (a reply in another project doesn't move it). A piece that neither the session's
+/// project its start names or keeps (a reply in another project doesn't move it). A start that names none takes the
+/// project `filled_projects` gives it. A piece that neither the session's
 /// next agent_start nor its reply_done ends runs until the last event at most TURN_MAX after it, so a turn still
 /// running counts as far as the log goes and a later recompute extends it.
 pub fn agent_turns(events: &[Event]) -> Vec<(Interval, Option<&str>)> {
@@ -1053,7 +1263,8 @@ pub fn agent_turns(events: &[Event]) -> Vec<(Interval, Option<&str>)> {
         )
     };
     let times: Vec<f64> = ev.iter().filter(|e| !about_the_device(&e.kind)).map(|e| e.ts).collect();
-    turns_v7(&ev, agent_start, TURN_MAX_SECS)
+    let projects = fills(&ev);
+    turns_v7(&ev, &projects, agent_start, TURN_MAX_SECS)
         .into_iter()
         .filter_map(|t| {
             let last = times[..times.partition_point(|&x| x <= t.until)].last().copied()?;
