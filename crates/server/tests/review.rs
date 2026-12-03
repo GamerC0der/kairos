@@ -427,6 +427,7 @@ fn beat(at: f64, path: Option<&str>) -> Kind {
         write: false,
         ai_lines: None,
         human_lines: None,
+        cursor: None,
     }
 }
 

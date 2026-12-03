@@ -741,7 +741,7 @@ fn facts_about_projects_and_commits_do_not_change_credit() {
                     5 => K::ProjectAlias { from: "x/y".into() },
                     6 => K::Unknown,
                     7 => K::Blocked { folder: kairos_core::event::Guarded::Documents, blocked: rng.chance(0.5) },
-                    _ => K::Heartbeat { at: ts, editor: None, language: None, category: None, path: None, write: rng.chance(0.5), ai_lines: Some(3), human_lines: None },
+                    _ => K::Heartbeat { at: ts, editor: None, language: None, category: None, path: None, write: rng.chance(0.5), ai_lines: Some(3), human_lines: None, cursor: None },
                 };
                 let at = rng.below(more.len() + 1);
                 more.insert(at, Event::new(ts, Some("ada/site".into()), kind));

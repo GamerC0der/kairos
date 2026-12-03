@@ -94,6 +94,7 @@ fn beat(c: &mut Chain, ts: f64, at: f64, path: &str) {
         write: false,
         ai_lines: None,
         human_lines: None,
+        cursor: None,
     };
     c.push(ts, Some("ada/site"), kind);
 }

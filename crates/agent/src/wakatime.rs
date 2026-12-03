@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use kairos_core::event::{Event, Kind, MAX_PATH_LEN};
+use kairos_core::event::{Cursor, Event, Kind, MAX_PATH_LEN};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::Project;
 use kairos_core::wakatime::{self, editor, from_agent, Released, Upstream};
@@ -170,6 +170,8 @@ fn heartbeat(
         };
         return Ok(Some(Event::new(now(), id, kind)));
     }
+    let spot = |k: &str| h.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    let cursor = Cursor { line: spot("lineno"), column: spot("cursorpos"), lines: spot("lines") };
     let kind = Kind::Heartbeat {
         at,
         editor: user_agent.and_then(editor),
@@ -179,6 +181,7 @@ fn heartbeat(
         write,
         ai_lines: lines("ai_line_changes"),
         human_lines: lines("human_line_changes"),
+        cursor: (cursor != Cursor::default()).then_some(cursor),
     };
     Ok(Some(Event::new(now(), found.map(|(proj, _)| proj.id), kind)))
 }
@@ -301,7 +304,7 @@ mod tests {
             {
                 "entity": abs("/w/kairos/src/main.rs"), "type": "file", "time": 1_700_000_000.5, "category": "coding",
                 "language": "Rust", "is_write": true, "project": "kairos", "branch": "main", "lineno": 4,
-                "human_line_changes": 3, "ai_line_changes": 12,
+                "cursorpos": 17, "lines": 120, "human_line_changes": 3, "ai_line_changes": 12,
                 "user_agent": "wakatime/v1.102.1 (linux-6.8.0-x86_64) go1.22.5 vscode/1.95.0 vscode-wakatime/24.6.2"
             },
             { "entity": abs("/home/a/notes.txt"), "type": "file", "time": 1_700_000_001.0 },
@@ -329,6 +332,7 @@ mod tests {
             write: false,
             ai_lines: None,
             human_lines: None,
+            cursor: None,
         };
         let first = Kind::Heartbeat {
             at: 1_700_000_000.5,
@@ -339,6 +343,7 @@ mod tests {
             write: true,
             ai_lines: Some(12),
             human_lines: Some(3),
+            cursor: Some(Cursor { line: Some(4), column: Some(17), lines: Some(120) }),
         };
         let beside = Kind::Heartbeat {
             at: 1_700_000_004.0,
@@ -349,6 +354,7 @@ mod tests {
             write: false,
             ai_lines: None,
             human_lines: None,
+            cursor: None,
         };
         let app = Kind::AiHeartbeat { at: 1_700_000_003.0, sent: true, agent: Some("claude-code".into()), path: None, language: None, write: false, ai_lines: None };
         let edit = Kind::AiHeartbeat {

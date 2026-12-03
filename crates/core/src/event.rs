@@ -59,6 +59,17 @@ pub struct FileChange {
     pub removed: u32,
 }
 
+/// From a wakatime plugin's heartbeat: the cursor's line and column and the file's length. Positions only, never text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u32>,
+}
+
 /// From git's reflog: the action only, never the message. `Arrived` is a commit made elsewhere (pulled, fast-forwarded, reset or checked out to).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -277,6 +288,8 @@ pub enum Kind {
         ai_lines: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         human_lines: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<Cursor>,
     },
     /// An "ai coding" heartbeat wakatime-cli made from an agent's log. `sent` ones came through the relay and went on to Hackatime. The
     /// others come from kairosd's own run of the person's wakatime-cli with AI sync on, which sends nothing anywhere: what Hackatime

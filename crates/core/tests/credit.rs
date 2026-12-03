@@ -597,6 +597,7 @@ fn project_facts_change_no_credit_and_anchor_no_project() {
         write: true,
         ai_lines: None,
         human_lines: Some(3),
+        cursor: None,
     }));
     let after = credit_v4(&with_git);
     assert_eq!(before, after);
@@ -650,7 +651,7 @@ fn credit_v5_output_is_unchanged() {
 // pinned_events plus what only v8 reads: an editor heartbeat naming another project, and a short gap with a trip in it.
 fn pinned_v8_events() -> Vec<Event> {
     let mut events = pinned_events();
-    events.push(ev(200.0, Some("a/b"), Kind::Heartbeat { at: 200.0, editor: Some("vscode".into()), language: None, category: None, path: None, write: false, ai_lines: None, human_lines: Some(1) }));
+    events.push(ev(200.0, Some("a/b"), Kind::Heartbeat { at: 200.0, editor: Some("vscode".into()), language: None, category: None, path: None, write: false, ai_lines: None, human_lines: Some(1), cursor: None }));
     events.extend([focus(3010.0, Class::BrowserUnknown, None), focus(3025.0, Class::Terminal, Some("x/y")), present(3120.0), present(3180.0)]);
     // An agent turn watched with no input after the prompt, then a terminal gap with one key press before it.
     events.extend([
@@ -1096,7 +1097,7 @@ fn human_heartbeat(at: f64) -> Event {
     ev(
         at,
         Some("o/r"),
-        Kind::Heartbeat { at, editor: None, language: None, category: None, path: None, write: true, ai_lines: None, human_lines: Some(4) },
+        Kind::Heartbeat { at, editor: None, language: None, category: None, path: None, write: true, ai_lines: None, human_lines: Some(4), cursor: None },
     )
 }
 
@@ -1204,19 +1205,19 @@ fn v6_saves_during_turns_of_harnesses_without_agent_edits_are_not_evidence_but_h
     ai_only.push(ev(
         300.0,
         Some("o/r"),
-        Kind::Heartbeat { at: 300.0, editor: None, language: None, category: None, path: None, write: true, ai_lines: Some(9), human_lines: Some(0) },
+        Kind::Heartbeat { at: 300.0, editor: None, language: None, category: None, path: None, write: true, ai_lines: Some(9), human_lines: Some(0), cursor: None },
     ));
     ai_only.push(ev(
         300.0,
         Some("o/r"),
-        Kind::Heartbeat { at: 300.0, editor: None, language: None, category: None, path: None, write: false, ai_lines: None, human_lines: Some(5) },
+        Kind::Heartbeat { at: 300.0, editor: None, language: None, category: None, path: None, write: false, ai_lines: None, human_lines: Some(5), cursor: None },
     ));
     assert_eq!(editing(&ai_only), 200.0);
 }
 
 fn editor_save(at: f64, path: Option<&str>, human_lines: Option<i64>, ai_lines: Option<i64>) -> Event {
     let path = path.map(str::to_string);
-    ev(at, Some("o/r"), Kind::Heartbeat { at, editor: Some("vscode".into()), language: None, category: None, path, write: true, ai_lines, human_lines })
+    ev(at, Some("o/r"), Kind::Heartbeat { at, editor: Some("vscode".into()), language: None, category: None, path, write: true, ai_lines, human_lines, cursor: None })
 }
 
 fn editing_v8(events: &[Event]) -> f64 {
@@ -1505,7 +1506,7 @@ fn v8_bridges_no_gap_with_a_pause_in_it() {
 }
 
 fn beat(at: f64, sent: f64, project: &str, ai_lines: Option<i64>, human_lines: Option<i64>) -> Event {
-    ev(sent, Some(project), Kind::Heartbeat { at, editor: Some("vscode".into()), language: None, category: None, path: None, write: false, ai_lines, human_lines })
+    ev(sent, Some(project), Kind::Heartbeat { at, editor: Some("vscode".into()), language: None, category: None, path: None, write: false, ai_lines, human_lines, cursor: None })
 }
 
 #[test]
@@ -1606,7 +1607,7 @@ fn v8_editor_time_the_gate_refused_is_not_bridged() {
         ];
         events.extend((1..=5).map(|m| present_with(60.0 * f64::from(m), &"f".repeat(15))));
         if hand_edit {
-            let save = Kind::Heartbeat { at: 180.0, editor: Some("vscode".into()), language: None, category: None, path: None, write: true, ai_lines: None, human_lines: Some(3) };
+            let save = Kind::Heartbeat { at: 180.0, editor: Some("vscode".into()), language: None, category: None, path: None, write: true, ai_lines: None, human_lines: Some(3), cursor: None };
             events.push(ev(180.0, Some("o/r"), save));
         }
         events.sort_by(|a, b| a.ts.total_cmp(&b.ts));

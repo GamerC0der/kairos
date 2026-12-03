@@ -315,7 +315,7 @@ impl Gen<'_> {
         let path = self.rng.chance(0.5).then(|| format!("src/f{}.rs", self.rng.below(4)));
         let ai_lines = self.rng.chance(0.3).then(|| self.rng.below(20) as i64);
         let ts = self.t;
-        self.push(ts, project, None, Kind::Heartbeat { at, editor: Some("vscode".into()), language: None, category: None, path, write, ai_lines, human_lines });
+        self.push(ts, project, None, Kind::Heartbeat { at, editor: Some("vscode".into()), language: None, category: None, path, write, ai_lines, human_lines, cursor: None });
     }
 
     fn pause(&mut self) {
@@ -357,7 +357,7 @@ impl Gen<'_> {
             sent,
             project,
             None,
-            Kind::Heartbeat { at: seen, editor: Some("vscode".into()), language: None, category: None, path: None, write: true, ai_lines: None, human_lines: Some(5) },
+            Kind::Heartbeat { at: seen, editor: Some("vscode".into()), language: None, category: None, path: None, write: true, ai_lines: None, human_lines: Some(5), cursor: None },
         );
     }
 
