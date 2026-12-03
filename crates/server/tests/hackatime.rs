@@ -19,6 +19,7 @@ const WINDOW: &str = "start_date=2026-06-01&end_date=2026-06-03";
 const SAM: &str = "USAM00001";
 const LEE: &str = "ULEE00001";
 const MAYA: &str = "UMAYA0001";
+const ALEX: &str = "UALEX0001";
 
 #[derive(Default)]
 struct Fake {
@@ -40,6 +41,12 @@ fn fixtures(slack: &str) -> Vec<(&'static str, f64, f64)> {
             ("game", 20000.0, 21000.0), // the laptop while Kairos was paused
         ],
         LEE => vec![("site", 30000.0, 30600.0)],
+        ALEX => vec![
+            ("app", 0.0, 1800.0),    // the laptop while an agent ran
+            ("app", 3600.0, 3840.0), // the agent's "ai coding" heartbeats Kairos relayed
+            ("app", 5000.0, 5120.0), // one that reached the server an hour late
+            ("app", 7200.0, 7800.0), // a school PC with no Kairos
+        ],
         _ => vec![],
     }
 }
@@ -63,7 +70,7 @@ fn gate(f: &Fake, h: &HeaderMap, slack: &str, q: &HashMap<String, String>) -> Op
     if f.down.load(Ordering::SeqCst) {
         return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
     }
-    if ![SAM, LEE, MAYA].contains(&slack) {
+    if ![SAM, LEE, MAYA, ALEX].contains(&slack) {
         return Some((StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response());
     }
     if slack == LEE && token_owner(h) != Some(LEE) {
@@ -308,6 +315,33 @@ async fn programs_get_hackatime_time_from_where_kairos_was_not() {
     let r = read(&app, &format!("/api/v1/users/{SAM}/heartbeats/spans?{WINDOW}&filter_by_project=sam/game,game"), Some(&key), None).await;
     let spans: Vec<(f64, f64)> = r.json()["spans"].as_array().unwrap().iter().map(|s| (s["start_time"].as_f64().unwrap() - D, s["end_time"].as_f64().unwrap() - D)).collect();
     assert_eq!(spans, vec![(0.0, 3600.0), (7200.0, 9000.0)]);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn agent_time_brings_no_hackatime_time() {
+    let (app, _fake, key) = setup().await;
+    let (uid, dev) = user(&app, "alex", Some(ALEX)).await;
+    app.st.pool.get().await.unwrap().execute(
+        "INSERT INTO agent_spans (device_id, user_id, start_ts, end_ts, project) VALUES ($1, $2, $3, $4, 'alex/app')",
+        &[&dev, &uid, &D, &(D + 1800.0)],
+    )
+    .await
+    .unwrap();
+    event(&app, dev, 1, 3605.0, "ai_heartbeat", json!({ "at": D + 3600.0, "sent": true })).await;
+    event(&app, dev, 2, 3725.0, "ai_heartbeat", json!({ "at": D + 3720.0 })).await;
+    event(&app, dev, 3, 8600.0, "ai_heartbeat", json!({ "at": D + 5000.0, "sent": true })).await;
+
+    // Only the school PC's 10 minutes are added.
+    let r = read(&app, &format!("/api/v1/users/{ALEX}/stats?{WINDOW}&total_seconds=true"), Some(&key), None).await;
+    assert_eq!(r.json(), json!({ "total_seconds": 600, "kairos": { "hackatime_seconds": 600, "hackatime": "ok" } }));
+    let r = read(&app, &format!("/api/v1/users/{ALEX}/stats?{WINDOW}&features=projects"), Some(&key), None).await;
+    let rows: HashMap<String, i64> =
+        r.json()["data"]["projects"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap().to_string(), p["total_seconds"].as_i64().unwrap())).collect();
+    assert_eq!(rows, HashMap::from([("app".to_string(), 600)]));
+    let r = read(&app, &format!("/api/v1/users/{ALEX}/projects/details?{WINDOW}"), Some(&key), None).await;
+    let p = &r.json()["projects"][0];
+    assert_eq!((p["name"].clone(), p["total_seconds"].clone(), p["hackatime_seconds"].clone()), (json!("app"), json!(600), json!(600)));
     app.finish().await;
 }
 

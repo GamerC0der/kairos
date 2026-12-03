@@ -9,12 +9,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::DateTime;
 use futures_util::future::join_all;
-use kairos_core::credit::PAUSE_MAX_SECS;
+use kairos_core::credit::{HEARTBEAT_LAG_SECS, PAUSE_MAX_SECS};
 use kairos_core::{union, Interval};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use crate::api::stats::load_carved;
+use crate::credit::MAX_SPAN;
 use crate::util::{err, urlenc, Res};
 use crate::St;
 
@@ -212,7 +213,8 @@ pub async fn project_rows(st: &St, p: &Person, win: (f64, f64), names: Option<&[
 }
 
 /// When Kairos was there for this person: credited time, editor heartbeats it relayed, minutes someone was at one of
-/// their devices, and pauses. Hackatime time in any of these is already Kairos's to judge.
+/// their devices, pauses, and agent time (agent runs and their "ai coding" heartbeats). Hackatime time in any of these
+/// is already Kairos's to judge.
 pub async fn seen_by_kairos(st: &St, user_id: i64, (start, end): (f64, f64)) -> Res<Vec<Interval>> {
     let mut seen: Vec<Interval> = load_carved(st, user_id, start, end).await?.into_iter().map(|s| (s.start, s.end)).collect();
     let c = st.pool.get().await?;
@@ -220,7 +222,23 @@ pub async fn seen_by_kairos(st: &St, user_id: i64, (start, end): (f64, f64)) -> 
         .query("SELECT time FROM heartbeats WHERE user_id = $1 AND time >= $2 AND time <= $3", &[&user_id, &(start - HEARTBEAT_REACH), &end])
         .await?;
     seen.extend(beats.iter().map(|r| r.get::<_, f64>(0)).map(|t| (t, t + HEARTBEAT_REACH)));
+    let agents = c
+        .query(
+            "SELECT start_ts, end_ts FROM agent_spans WHERE user_id = $1 AND start_ts >= $2 AND start_ts < $3 AND end_ts > $4",
+            &[&user_id, &(start - MAX_SPAN), &end, &start],
+        )
+        .await?;
+    seen.extend(agents.iter().map(|r| (r.get::<_, f64>(0), r.get::<_, f64>(1))));
     let devices: Vec<i64> = c.query("SELECT id FROM devices WHERE user_id = $1", &[&user_id]).await?.iter().map(|r| r.get(0)).collect();
+    // No upper bound on ts: wakatime-cli's offline queue and a fresh install's backfill reach the relay long after `at`.
+    let ai = c
+        .query(
+            "SELECT at FROM (SELECT CASE WHEN jsonb_typeof(body->'at') = 'number' THEN (body->>'at')::float8 END AS at FROM events
+             WHERE device_id = ANY($1) AND kind = 'ai_heartbeat' AND ts >= $2) e WHERE at >= $3 AND at <= $4",
+            &[&devices, &(start - HEARTBEAT_REACH - HEARTBEAT_LAG_SECS), &(start - HEARTBEAT_REACH), &end],
+        )
+        .await?;
+    seen.extend(ai.iter().map(|r| r.get::<_, f64>(0)).map(|t| (t, t + HEARTBEAT_REACH)));
     let rows = c
         .query(
             "SELECT device_id, ts, kind, (body->>'until')::float8 FROM events
