@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Project {
@@ -12,12 +13,24 @@ const MARKERS: &[&str] = &[
     "Cargo.toml", "package.json", "pyproject.toml", "go.mod", "deno.json", "build.gradle", "build.gradle.kts",
     "pom.xml", "Gemfile", "composer.json", "project.godot", "CMakeLists.txt", "Makefile", ".magicbox",
 ];
-const CODE_DIRS: &[&str] = &["Projects", "projects", "code", "src", "dev", "repos", "magicbox", "active"];
+// Compared ignoring case. The JetBrains IDEs and Android Studio each keep projects in a folder of their own in home.
+const CODE_DIRS: &[&str] = &[
+    "projects", "code", "src", "dev", "repos", "magicbox", "active", "developer", "arduino", "unreal projects",
+    "pycharmprojects", "ideaprojects", "webstormprojects", "clionprojects", "golandprojects", "rustroverprojects",
+    "phpstormprojects", "riderprojects", "rubymineprojects", "androidstudioprojects", "netbeansprojects",
+];
 const MAX_EDITOR_FOLDERS: usize = 512;
+const DAY: f64 = 86400.0;
+const FORGET_EDITOR_FOLDER_SECS: f64 = 30.0 * DAY;
 
 pub fn project_of(path: &Path) -> Option<Project> {
-    let open = |start: &Path| EDITOR.lock().ok().and_then(|e| opened_in_editor(start, &e.list));
+    let open = |start: &Path| EDITOR.lock().ok().and_then(|e| opened_in_editor(start, e.open(unix_now())));
     project_in(path, dirs::home_dir().as_deref(), open)
+}
+
+/// `project_of` from git and project files alone, leaving out the folders editors have open.
+pub fn project_from_files(path: &Path) -> Option<Project> {
+    project_in(path, dirs::home_dir().as_deref(), |_| None)
 }
 
 // Git first, then a project marker file, then the deeper of a folder an editor has open and a folder right inside a code
@@ -106,6 +119,8 @@ fn folder_project(start: &Path, home: &Path) -> Option<(Project, bool)> {
     if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
         return None;
     }
+    // macOS apps keep their own files in ~/Library, and Xcode builds into ~/Library/Developer.
+    let library = cfg!(target_os = "macos") && rel.starts_with("Library");
     let mut cur = home.to_path_buf();
     let mut fallback = None;
     let mut parent_is_code_dir = false;
@@ -118,38 +133,56 @@ fn folder_project(start: &Path, home: &Path) -> Option<(Project, bool)> {
         if parent_is_code_dir && fallback.is_none() {
             fallback = Some(Project { id: name.to_string(), root: cur.clone() });
         }
-        parent_is_code_dir = CODE_DIRS.contains(&name.as_ref());
+        parent_is_code_dir = !library && code_dir(&name);
     }
     fallback.map(|p| (p, false))
 }
 
+fn code_dir(name: &str) -> bool {
+    CODE_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name))
+}
+
 // The deepest folder an editor has open that holds `start`: WakaTime names a project with no git after it.
-fn opened_in_editor(start: &Path, open: &[PathBuf]) -> Option<Project> {
-    let root = open.iter().filter(|f| under(start, f)).max_by_key(|f| f.components().count())?;
+fn opened_in_editor<'a>(start: &Path, open: impl IntoIterator<Item = &'a PathBuf>) -> Option<Project> {
+    let root = open.into_iter().filter(|f| under(start, f)).max_by_key(|f| f.components().count())?;
     Some(Project { id: root.file_name()?.to_string_lossy().into_owned(), root: root.clone() })
 }
 
-/// The folders people have open in their editors, as the WakaTime plugins report them, kept on disk so the projects
-/// they name outlast a restart.
+/// The folders people have open in their editors, as the WakaTime plugins report them, with when each was last seen (to the
+/// day), kept on disk so the projects they name outlast a restart. One not seen for 30 days is forgotten.
 struct EditorFolders {
     path: Option<PathBuf>,
-    list: Vec<PathBuf>,
+    seen: Vec<(PathBuf, f64)>,
     changed: bool,
 }
 
-static EDITOR: Mutex<EditorFolders> = Mutex::new(EditorFolders { path: None, list: Vec::new(), changed: false });
+impl EditorFolders {
+    fn open(&self, now: f64) -> impl Iterator<Item = &PathBuf> {
+        self.seen.iter().filter(move |(_, at)| now - at < FORGET_EDITOR_FOLDER_SECS).map(|(f, _)| f)
+    }
+}
+
+static EDITOR: Mutex<EditorFolders> = Mutex::new(EditorFolders { path: None, seen: Vec::new(), changed: false });
+
+fn unix_now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
 
 pub fn load_editor_folders(path: PathBuf) {
-    let list: Vec<PathBuf> = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut seen: Vec<(PathBuf, f64)> = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let now = unix_now();
+    seen.retain(|(_, at)| now - at < FORGET_EDITOR_FOLDER_SECS);
     if let Ok(mut e) = EDITOR.lock() {
-        *e = EditorFolders { path: Some(path), list, changed: false };
+        *e = EditorFolders { path: Some(path), seen, changed: false };
     }
 }
 
 pub fn save_editor_folders() {
     let Ok(mut e) = EDITOR.lock() else { return };
     let (Some(path), true) = (e.path.clone(), e.changed) else { return };
-    let Ok(text) = serde_json::to_string(&e.list) else { return };
+    let now = unix_now();
+    e.seen.retain(|(_, at)| now - at < FORGET_EDITOR_FOLDER_SECS);
+    let Ok(text) = serde_json::to_string(&e.seen) else { return };
     let tmp = path.with_extension("json.tmp");
     if fs::write(&tmp, text).is_ok() && fs::rename(&tmp, &path).is_ok() {
         e.changed = false;
@@ -159,20 +192,32 @@ pub fn save_editor_folders() {
 /// Notes a folder an editor has open. Home, the folders above it, Documents, Desktop and Downloads hold many projects,
 /// and tool folders hold none, so opening one of them names no project.
 pub fn note_editor_folder(folder: &Path) {
-    let known = EDITOR.lock().is_ok_and(|e| e.list.iter().any(|f| f == folder));
-    if !known && one_project(folder, &holders()) && !tool_folder(folder) && !folder.join(".git").exists() {
-        remember(folder);
+    let now = unix_now();
+    if let Ok(mut guard) = EDITOR.lock() {
+        let e = &mut *guard;
+        if let Some((_, at)) = e.seen.iter_mut().find(|(f, _)| f == folder) {
+            if now - *at >= DAY {
+                *at = now;
+                e.changed = true;
+            }
+            return;
+        }
+    }
+    if !folder.join(".git").exists() && one_project(folder, &holders()) && !tool_folder(folder) {
+        remember(folder, now);
     }
 }
 
-fn remember(folder: &Path) {
+fn remember(folder: &Path, now: f64) {
     let Ok(mut e) = EDITOR.lock() else { return };
-    if e.list.iter().any(|f| f == folder) {
+    if e.seen.iter().any(|(f, _)| f == folder) {
         return;
     }
-    e.list.push(folder.to_path_buf());
-    if e.list.len() > MAX_EDITOR_FOLDERS {
-        e.list.remove(0);
+    e.seen.push((folder.to_path_buf(), now));
+    if e.seen.len() > MAX_EDITOR_FOLDERS {
+        if let Some(oldest) = e.seen.iter().enumerate().min_by(|a, b| a.1 .1.total_cmp(&b.1 .1)).map(|(i, _)| i) {
+            e.seen.remove(oldest);
+        }
     }
     e.changed = true;
 }
@@ -339,13 +384,40 @@ mod tests {
         fs::create_dir_all(dir.join("mygame")).unwrap();
         let path = dir.join("editor-folders.json");
         load_editor_folders(path.clone());
-        remember(&dir.join("mygame"));
-        remember(&dir.join("mygame"));
+        let now = unix_now();
+        remember(&dir.join("mygame"), now);
+        remember(&dir.join("mygame"), now + 5.0);
         save_editor_folders();
-        assert_eq!(fs::read_to_string(&path).unwrap(), serde_json::to_string(&[dir.join("mygame")]).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), serde_json::to_string(&[(dir.join("mygame"), now)]).unwrap());
+        let saved = [(dir.join("mygame"), now - 29.0 * DAY), (dir.join("old"), now - 31.0 * DAY)];
+        fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
+        fs::create_dir_all(dir.join("old")).unwrap();
         load_editor_folders(path.clone());
         assert_eq!(project_of(&dir.join("mygame")).map(|p| p.id), Some("mygame".into()));
+        assert_eq!(project_from_files(&dir.join("mygame")), None, "programs only go by git and project files");
+        assert_eq!(project_of(&dir.join("old")), None, "not seen for a month");
+        let open = |at: f64| EditorFolders { path: None, seen: saved.to_vec(), changed: false }.open(at).cloned().collect::<Vec<_>>();
+        assert_eq!(open(now + 2.0 * DAY), Vec::<PathBuf>::new(), "forgotten while running too");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folders_ides_keep_projects_in_hold_projects() {
+        let home = PathBuf::from("/home/ada");
+        for (dir, root) in [
+            ("PycharmProjects/game/src", Some("PycharmProjects/game")),
+            ("IdeaProjects/server", Some("IdeaProjects/server")),
+            ("AndroidStudioProjects/app/src", Some("AndroidStudioProjects/app")),
+            ("Developer/tool/Sources", Some("Developer/tool")),
+            ("Documents/Arduino/blink", Some("Documents/Arduino/blink")),
+            ("Code/site", Some("Code/site")),
+            ("Documents/School Projects/History", None),
+        ] {
+            let got = folder_project(&home.join(dir), &home).map(|(p, marked)| (p.root, marked));
+            assert_eq!(got, root.map(|r| (home.join(r), false)), "{dir}");
+        }
+        let xcode = folder_project(&home.join("Library/Developer/Xcode/DerivedData/App-abc/Build"), &home);
+        assert_eq!(xcode.is_some(), !cfg!(target_os = "macos"), "Xcode's builds on a Mac");
     }
 
     #[test]

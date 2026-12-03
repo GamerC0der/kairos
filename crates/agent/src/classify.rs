@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use kairos_core::event::{App, Class, Testing};
 use kairos_core::exclude::Exclusions;
-use kairos_core::project::{own_folder, project_of, tool_folder, Project};
+use kairos_core::project::{own_folder, project_from_files, project_of, tool_folder, Project};
 use kairos_core::sources::wsl::{distro_root, windows_path};
 use kairos_core::sources::{opencode, t3code};
 
@@ -290,12 +290,16 @@ struct Guard<'a> {
 
 impl Guard<'_> {
     fn project(&self, path: &Path) -> Option<Project> {
+        self.project_by(path, project_of)
+    }
+
+    fn project_by(&self, path: &Path, lookup: fn(&Path) -> Option<Project>) -> Option<Project> {
         crate::blocked::note(path);
         if self.ex.covers(path) {
             self.hit.set(true);
             return None;
         }
-        let project = project_of(path)?;
+        let project = lookup(path)?;
         if self.ex.covers(&project.root) {
             self.hit.set(true);
             return None;
@@ -389,19 +393,21 @@ fn title_names(title: &str) -> Vec<String> {
     out
 }
 
+// Only git and project files make a program testing. A folder once opened in an editor would make anything started from it
+// (a game, a downloaded app) testing.
 fn process_project<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<Project> {
     let exe = p.exe(pid);
-    if let Some(proj) = p.cwd(pid).and_then(|c| g.project(&c)).filter(|proj| !tool_folder(&proj.root)) {
+    if let Some(proj) = p.cwd(pid).and_then(|c| g.project_by(&c, project_from_files)).filter(|proj| !tool_folder(&proj.root)) {
         g.tested.set(Some(if is_runtime(p, pid, exe.as_deref()) {
             Testing::Runtime
-        } else if exe.as_deref().and_then(Path::parent).and_then(project_of).is_some_and(|e| e.id == proj.id) {
+        } else if exe.as_deref().and_then(Path::parent).and_then(project_from_files).is_some_and(|e| e.id == proj.id) {
             Testing::Program
         } else {
             Testing::Folder
         }));
         return Some(proj);
     }
-    let proj = exe.and_then(|e| e.parent().and_then(|d| g.project(d))).filter(|proj| own_folder(&proj.root))?;
+    let proj = exe.and_then(|e| e.parent().and_then(|d| g.project_by(d, project_from_files))).filter(|proj| own_folder(&proj.root))?;
     g.tested.set(Some(Testing::Program));
     Some(proj)
 }
