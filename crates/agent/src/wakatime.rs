@@ -186,6 +186,27 @@ fn heartbeat(
     Ok(Some(Event::new(now(), found.map(|(proj, _)| proj.id), kind)))
 }
 
+/// The folders the editor plugins have open: wakatime-cli counts the slashes in the folder it named the project after.
+pub fn editor_folders(body: &Value) -> Vec<PathBuf> {
+    let list = match body {
+        Value::Array(list) => list.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    list.iter().take(MAX_HEARTBEATS).filter_map(editor_folder).collect()
+}
+
+fn editor_folder(h: &Value) -> Option<PathBuf> {
+    if from_agent(h) || h.get("type").and_then(Value::as_str).is_some_and(|t| t != "file") {
+        return None;
+    }
+    let name = h.get("project")?.as_str().filter(|n| !n.is_empty())?;
+    let slashes = usize::try_from(h.get("project_root_count")?.as_u64()?).ok()?;
+    let entity = h.get("entity")?.as_str().filter(|e| Path::new(e).is_absolute())?;
+    let end = entity.char_indices().filter(|&(_, c)| c == '/' || (cfg!(windows) && c == '\\')).nth(slashes.checked_sub(1)?)?.0;
+    let folder = PathBuf::from(&entity[..end]);
+    (folder.file_name()? == name).then_some(folder)
+}
+
 pub fn today(secs: f64) -> Value {
     let secs = secs.max(0.0);
     let whole = secs as u64;
@@ -440,6 +461,29 @@ mod tests {
         let (events, answers) = heartbeats(&Value::Array(many), None, Via::Relay, project, |_| None, &Exclusions::default());
         assert_eq!(events.len(), MAX_HEARTBEATS);
         assert_eq!(answers.iter().filter(|a| a[1] == 400).count(), 2);
+    }
+
+    #[test]
+    fn editor_folders_come_from_the_slashes_wakatime_cli_counted() {
+        let file = abs("/home/ada/Documents/mygame/src/main.py");
+        let beat = |project: &str, count: u64| json!({ "entity": file, "type": "file", "project": project, "project_root_count": count, "time": 1.0 });
+        let body = json!([
+            beat("mygame", 5),
+            beat("src", 5),
+            beat("", 5),
+            beat("mygame", 0),
+            beat("mygame", 40),
+            { "entity": file, "type": "file", "project": "mygame", "time": 1.0 },
+            { "entity": "main.py", "type": "file", "project": "mygame", "project_root_count": 1, "time": 1.0 },
+            { "entity": file, "type": "file", "project": "mygame", "project_root_count": 5, "ai_session": "s1", "time": 1.0 },
+            { "entity": abs("/home/ada/site"), "type": "app", "project": "site", "project_root_count": 3, "time": 1.0 },
+        ]);
+        assert_eq!(editor_folders(&body), vec![PathBuf::from(abs("/home/ada/Documents/mygame"))]);
+        #[cfg(windows)]
+        assert_eq!(
+            editor_folders(&json!({ "entity": r"C:\Users\Ada\Documents\mygame\main.py", "project": "mygame", "project_root_count": 5, "time": 1.0 })),
+            vec![PathBuf::from(r"C:\Users\Ada\Documents\mygame")]
+        );
     }
 
     #[test]

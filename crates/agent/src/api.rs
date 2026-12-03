@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::Local;
-use kairos_core::project::project_of;
+use kairos_core::project::{note_editor_folder, project_of};
 use kairos_core::wakatime::Upstream;
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -570,8 +570,14 @@ fn heartbeats(ctx: &Ctx, body: &[u8], req: &Req, via: Via) -> Resp {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let excluded = ctx.excluded.current();
+    if via == Via::Relay {
+        for folder in wakatime::editor_folders(&beats).iter().filter(|f| !excluded.covers(f)) {
+            note_editor_folder(folder);
+        }
+    }
     let session = |s: &str| ctx.sessions.cwd(s);
-    let (events, responses) = wakatime::heartbeats(&beats, req.user_agent, via, project_of, session, &ctx.excluded.current());
+    let (events, responses) = wakatime::heartbeats(&beats, req.user_agent, via, project_of, session, &excluded);
     for e in events {
         if ctx.msgs.send(Msg::Event(e)).is_err() {
             return Resp::error(503, "recorder is not running");
