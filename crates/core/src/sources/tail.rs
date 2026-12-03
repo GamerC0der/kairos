@@ -33,6 +33,11 @@ pub fn watch_changes() {
 
 type Wants = Box<dyn Fn(&Path, &Path) -> bool + Send>;
 
+// A network share like \\wsl$ can take a watch and never report a change.
+fn on_share(roots: &[PathBuf]) -> bool {
+    roots.iter().any(|r| r.to_string_lossy().starts_with(r"\\"))
+}
+
 // Before the first poll (and with no restored state) existing content is skipped, so installing the app never imports old history.
 // Every store read this way holds one JSON value per line.
 pub struct Tail {
@@ -191,6 +196,7 @@ impl Tail {
         list: impl Fn(&Path, &mut Vec<PathBuf>) + Send + 'static,
         wants: impl Fn(&Path, &Path) -> bool + Send + 'static,
     ) -> Tail {
+        let watching = WATCH.load(Ordering::Relaxed) && !on_share(&roots);
         Tail {
             roots,
             list: Box::new(list),
@@ -199,7 +205,7 @@ impl Tail {
             since: None,
             polled: None,
             walked: false,
-            watching: WATCH.load(Ordering::Relaxed),
+            watching,
             watch: None,
             hot: HashMap::new(),
             health: Health::default(),
@@ -398,6 +404,12 @@ mod tests {
 
     fn append(p: &Path, text: &str) {
         std::fs::OpenOptions::new().append(true).open(p).unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_tail_on_a_share_lists_every_poll() {
+        assert!(on_share(&[PathBuf::from(r"\\wsl$\Ubuntu\home\ada\.claude\projects")]));
+        assert!(!on_share(&[PathBuf::from(r"C:\Users\Ada\.claude\projects"), PathBuf::from("/home/ada/.codex/sessions")]));
     }
 
     fn watched(roots: Vec<PathBuf>) -> Tail {
