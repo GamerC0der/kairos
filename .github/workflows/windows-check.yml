@@ -154,6 +154,8 @@ jobs:
             Start-Sleep -Seconds 1
             Write-Host '--- events'
             Get-Content -Path "$data\events-*.jsonl" -ErrorAction SilentlyContinue
+            Write-Host '--- local'
+            Get-Content -Path "$data\local-*.jsonl" -ErrorAction SilentlyContinue
             Write-Host '--- kairosd.log'
             Get-Content -Path "$data\kairosd.log" -ErrorAction SilentlyContinue
           }
@@ -163,9 +165,11 @@ jobs:
           if ($backends.focus -ne 'GetForegroundWindow' -or $backends.idle -ne 'GetLastInputInfo') {
             throw "backends were focus=$($backends.focus) idle=$($backends.idle)"
           }
-          $kinds = @($events | ForEach-Object { $_.kind })
-          $idle = [array]::IndexOf($kinds, 'idle')
-          if ($idle -lt 0 -or $idle -gt [array]::IndexOf($kinds, 'present')) { throw 'no idle event before the present tick' }
+          # Idle outside a coding session stays in the local log.
+          $local = @(foreach ($line in (Get-Content -Path "$data\local-*.jsonl" -ErrorAction SilentlyContinue)) { try { $line | ConvertFrom-Json } catch { } })
+          $idle = @($events + $local | Where-Object { $_.kind -eq 'idle' } | Sort-Object ts) | Select-Object -First 1
+          $present = @($events | Where-Object { $_.kind -eq 'present' }) | Select-Object -First 1
+          if (-not $idle -or $idle.ts -gt $present.ts) { throw 'no idle event before the present tick' }
           $leaks = @(Get-ChildItem -LiteralPath $data -File -Recurse | Where-Object { [IO.File]::ReadAllText($_.FullName).Contains('secret') })
           if ($leaks) { throw "a commit message reached $($leaks.Name -join ', ')" }
           if (Test-Mentions "$data\kairosd.log" 'running without a tray') { throw 'the tray did not start' }
