@@ -701,6 +701,14 @@ fn pinned_v12_events() -> Vec<Event> {
     events
 }
 
+// v12 shares its code with v8 to v11, and stored credit from them must not move.
+#[test]
+fn credit_v11_stays_what_revision_11_stored() {
+    let events = pinned_v10_events();
+    let out = format!("{:?}{:?}", Rule::V11.apply(&events), agent_turns(&events));
+    assert_eq!(blake3::hash(out.as_bytes()).to_hex().to_string(), "a9682483b71c6ca5c1553b32ff5fa33ad5033a9d5aa2e54e2e98f73e08377088", "{out}");
+}
+
 #[test]
 fn stored_credit_is_pinned_to_the_revision() {
     let events = pinned_v12_events();
@@ -1807,7 +1815,7 @@ fn v12_an_agent_started_outside_the_project_gates_its_editor_time() {
     let mut saved = events.clone();
     saved.push(save(200.0, "o/r"));
     saved.sort_by(|a, b| a.ts.total_cmp(&b.ts));
-    assert!(secs_in(&credit_v12(&saved), CreditClass::Editing, 30.0, 600.0) >= 200.0, "a save of their own still vouches for it");
+    assert_eq!(secs_in(&credit_v12(&saved), CreditClass::Editing, 30.0, 600.0), 240.0, "a save of their own vouches for two minutes either side");
     assert_eq!(Rule::parse("v12"), Some(Rule::V12));
     assert_eq!(Rule::V12.name(), "credit_v12");
     assert_eq!(Rule::V12.apply(&events), credit_v12(&events));

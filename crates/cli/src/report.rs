@@ -60,11 +60,11 @@ fn parse(args: &[String], allow_json: bool) -> Result<Opts> {
                 let v = inline.or_else(|| it.next().cloned()).context("--date needs a value")?;
                 o.date = Some(NaiveDate::parse_from_str(&v, "%Y-%m-%d").context("--date must be YYYY-MM-DD")?);
             }
-            other => bail!("unknown argument {other:?}\nusage: kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9] [--json [--spans [--tune KEY=VALUE]...]] | kairos verify [--date YYYY-MM-DD]"),
+            other => bail!("unknown argument {other:?}\nusage: kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9|v10|v11|v12] [--json [--spans [--tune KEY=VALUE]...]] | kairos verify [--date YYYY-MM-DD]"),
         }
     }
     if tuned && !(o.spans && matches!(o.rule, Rule::V6 | Rule::V7 | Rule::V8 | Rule::V9 | Rule::V10 | Rule::V11 | Rule::V12)) {
-        bail!("--tune needs --spans and the v6, v7, v8 or v9 rule");
+        bail!("--tune needs --spans and a rule from v6 to v12");
     }
     Ok(o)
 }
