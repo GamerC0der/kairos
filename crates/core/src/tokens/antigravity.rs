@@ -39,7 +39,9 @@ fn slug(name: &str) -> String {
 }
 
 fn step(conv: &mut Conv, log: &Path, e: &Value, since: f64) -> Option<Use> {
-    if let Some(m) = e.get("content").and_then(Value::as_str).filter(|c| c.contains("`Model Selection`")).and_then(selected_model) {
+    let said = |k: &str, v: &str| e.get(k).and_then(Value::as_str) == Some(v);
+    // Only the person's own input step: a file or tool output (Kairos's own source, say) can quote the same words.
+    if let Some(m) = e.get("content").and_then(Value::as_str).filter(|_| said("type", "USER_INPUT") && said("source", "USER_EXPLICIT")).and_then(selected_model) {
         conv.model = Some(slug(&m));
     }
     if let Some(m) = e.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
@@ -146,6 +148,18 @@ mod tests {
         let got = r.read(SINCE);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].model, "m");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_persons_settings_change_names_the_model() {
+        let root = dir("agy-quoted");
+        let t = log(&root, "c1");
+        let quoted = r#"{"type":"VIEW_FILE","source":"MODEL","step_index":1,"created_at":"2026-11-24T09:32:41Z","content":"contains(\"`Model Selection`\") ... view any lines of the file which were not shown to complete your task"}"#;
+        let asked = r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":2,"created_at":"2026-11-24T09:32:42Z","content":"<USER_REQUEST>why does it say changed setting `Model Selection` from A to b</USER_REQUEST>"}"#;
+        write(&t, &format!("{}{quoted}\n{asked}\n{}", step(0, "2026-11-24T09:32:40Z", Some("m"), (1, 1, 0)), step(3, "2026-11-24T09:32:45Z", None, (2, 2, 0))));
+        let got = Antigravity::new(vec![root.clone()]).read(SINCE);
+        assert_eq!(got.iter().map(|u| u.model.as_str()).collect::<Vec<_>>(), ["m", "m"]);
         let _ = fs::remove_dir_all(&root);
     }
 
