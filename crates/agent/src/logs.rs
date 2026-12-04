@@ -153,6 +153,7 @@ fn event_of(f: Found, harness: &str, ex: &Exclusions, projects: &mut Lookups, wa
                 |dir| cached_project(projects, &dir.to_path_buf()).or_else(|| loose_project(dir)).filter(|p| !ex.covers(&p.root)),
             );
             let (p, path) = found?;
+            let _ = watch.send(Watch::Seen(p.root.clone(), p.id.clone()));
             (Some(p), Kind::AgentEdit { session, path, added, removed })
         }
         kind => {

@@ -30,6 +30,9 @@ const EPERM: i32 = 1;
 
 pub enum Watch {
     Root(PathBuf, String),
+    /// A project only an agent's edits named: its id is noted, so a later id is reported as the same project, but its
+    /// folder isn't watched.
+    Seen(PathBuf, String),
     Fs(notify::Event),
 }
 
@@ -110,10 +113,7 @@ impl State {
     }
 
     fn add_root(&mut self, root: PathBuf, id: String, ex: &Exclusions, ids: &mut ProjectIds, out: &Sender<Msg>, git: &Sender<git::Cmd>) {
-        if let Some(from) = ids.observe(&root, &id, now()) {
-            diag!("kairosd: project {from} is now {id}");
-            let _ = out.send(Msg::Event(Event::new(now(), Some(id.clone()), Kind::ProjectAlias { from })));
-        }
+        observe(&root, &id, ids, out);
         let _ = git.send(git::Cmd::Root(root.clone(), id.clone()));
         crate::blocked::note(&root);
         let known = self.roots.iter().position(|(r, _)| *r == root);
@@ -130,8 +130,23 @@ impl State {
         }
     }
 
+    fn seen(&mut self, root: PathBuf, id: String, ex: &Exclusions, ids: &mut ProjectIds, out: &Sender<Msg>, git: &Sender<git::Cmd>) {
+        if self.roots.iter().any(|(r, _)| *r == root) {
+            self.add_root(root, id, ex, ids, out, git);
+        } else {
+            observe(&root, &id, ids, out);
+        }
+    }
+
     fn project_of(&self, path: &Path) -> Option<&(PathBuf, String)> {
         self.roots.iter().filter(|(r, _)| path.starts_with(r)).max_by_key(|(r, _)| r.as_os_str().len())
+    }
+}
+
+fn observe(root: &Path, id: &str, ids: &mut ProjectIds, out: &Sender<Msg>) {
+    if let Some(from) = ids.observe(root, id, now()) {
+        diag!("kairosd: project {from} is now {id}");
+        let _ = out.send(Msg::Event(Event::new(now(), Some(id.to_string()), Kind::ProjectAlias { from })));
     }
 }
 
@@ -389,6 +404,33 @@ mod tests {
     }
 
     #[test]
+    fn a_project_only_agent_edits_named_is_reported_when_its_id_changes_but_not_watched() {
+        let base = std::env::temp_dir().join(format!("kairos-watch-seen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Lowkey/src")).unwrap();
+        fs::create_dir_all(base.join("data")).unwrap();
+        #[cfg(not(windows))]
+        let base = base.canonicalize().unwrap();
+        let root = base.join("Lowkey");
+        let (wtx, wrx) = mpsc::channel();
+        let (otx, orx) = mpsc::channel();
+        let (gtx, grx) = mpsc::channel();
+        spawn(wrx, wtx.clone(), otx, base.join("data"), gtx, Arc::new(Excluded::new(base.join("data"))));
+        wtx.send(Watch::Seen(root.clone(), "Lowkey".into())).unwrap();
+        wtx.send(Watch::Seen(root.clone(), "bri/lowkey".into())).unwrap();
+        wtx.send(Watch::Seen(root.clone(), "bri/lowkey".into())).unwrap();
+        let Msg::Event(e) = orx.recv_timeout(Duration::from_secs(3)).unwrap() else {
+            panic!("expected an event");
+        };
+        assert_eq!((e.project.as_deref(), e.kind), (Some("bri/lowkey"), Kind::ProjectAlias { from: "Lowkey".into() }));
+        std::thread::sleep(Duration::from_millis(700));
+        fs::write(root.join("src/a.rs"), "x").unwrap();
+        assert!(orx.recv_timeout(Duration::from_secs(3)).is_err(), "nothing watches a folder only an agent edited");
+        assert_eq!(grx.try_iter().count(), 0, "nor the git watcher");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a_save_in_a_repo_inside_the_watched_folder_goes_to_that_repo() {
         let base = std::env::temp_dir().join(format!("kairos-watch-nested-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -467,6 +509,12 @@ pub fn spawn(
                     let root = root.canonicalize().unwrap_or(root);
                     if !ex.covers(&root) {
                         st.add_root(root, id, &ex, &mut ids, &out, &git);
+                    }
+                }
+                Ok(Watch::Seen(root, id)) => {
+                    let root = root.canonicalize().unwrap_or(root);
+                    if !ex.covers(&root) {
+                        st.seen(root, id, &ex, &mut ids, &out, &git);
                     }
                 }
                 Ok(Watch::Fs(ev)) => {
