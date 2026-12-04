@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -119,8 +120,7 @@ fn folder_project(start: &Path, home: &Path) -> Option<(Project, bool)> {
     if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
         return None;
     }
-    // macOS apps keep their own files in ~/Library, and Xcode builds into ~/Library/Developer.
-    let library = cfg!(target_os = "macos") && rel.starts_with("Library");
+    let apps = app_files(rel, cfg!(target_os = "macos"));
     let mut cur = home.to_path_buf();
     let mut fallback = None;
     let mut parent_is_code_dir = false;
@@ -133,9 +133,21 @@ fn folder_project(start: &Path, home: &Path) -> Option<(Project, bool)> {
         if parent_is_code_dir && fallback.is_none() {
             fallback = Some(Project { id: name.to_string(), root: cur.clone() });
         }
-        parent_is_code_dir = !library && code_dir(&name);
+        parent_is_code_dir = !apps && code_dir(&name);
     }
     fallback.map(|p| (p, false))
+}
+
+// Apps keep their own files in AppData (VS Code's settings are in AppData\Roaming\Code) and on macOS in ~/Library (Xcode
+// builds into ~/Library/Developer), so no code folder there holds projects. iCloud Drive and the synced folders in
+// ~/Library are the person's own.
+fn app_files(rel: &Path, macos: bool) -> bool {
+    let mut parts = rel.components().map(|c| c.as_os_str().to_string_lossy());
+    match parts.next() {
+        Some(first) if first.eq_ignore_ascii_case("AppData") => true,
+        Some(first) if macos && first == "Library" => !matches!(parts.next().as_deref(), Some("Mobile Documents" | "CloudStorage")),
+        _ => false,
+    }
 }
 
 fn code_dir(name: &str) -> bool {
@@ -163,6 +175,12 @@ impl EditorFolders {
 }
 
 static EDITOR: Mutex<EditorFolders> = Mutex::new(EditorFolders { path: None, seen: Vec::new(), changed: false });
+static EDITOR_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// Changes when a folder is added, so a project looked up before it can be looked up again.
+pub fn editor_folders_version() -> u64 {
+    EDITOR_VERSION.load(Ordering::Relaxed)
+}
 
 fn unix_now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
@@ -177,6 +195,7 @@ pub fn load_editor_folders(path: PathBuf) {
     seen.retain(|(_, at)| now - at < FORGET_EDITOR_FOLDER_SECS);
     if let Ok(mut e) = EDITOR.lock() {
         *e = EditorFolders { path: Some(path), seen, changed: false };
+        EDITOR_VERSION.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -230,6 +249,7 @@ fn remember(folder: &Path, now: f64) {
         }
     }
     e.changed = true;
+    EDITOR_VERSION.fetch_add(1, Ordering::Relaxed);
 }
 
 // Linux knows Documents and the rest only when its user-dirs file names them, and Windows may move them to OneDrive. Synced
@@ -431,12 +451,18 @@ mod tests {
             ("Documents/Arduino/blink", Some("Documents/Arduino/blink")),
             ("Code/site", Some("Code/site")),
             ("Documents/School Projects/History", None),
+            ("AppData/Roaming/Code/User", None),
         ] {
             let got = folder_project(&home.join(dir), &home).map(|(p, marked)| (p.root, marked));
             assert_eq!(got, root.map(|r| (home.join(r), false)), "{dir}");
         }
         let xcode = folder_project(&home.join("Library/Developer/Xcode/DerivedData/App-abc/Build"), &home);
         assert_eq!(xcode.is_some(), !cfg!(target_os = "macos"), "Xcode's builds on a Mac");
+        let mac = |p: &str| app_files(Path::new(p), true);
+        assert!(mac("Library/Developer/Xcode") && mac("Library/Application Support/Code/User"));
+        assert!(!mac("Library/Mobile Documents/com~apple~CloudDocs/Projects/game"), "iCloud Drive");
+        assert!(!mac("Library/CloudStorage/Dropbox/Projects/game"));
+        assert!(!app_files(Path::new("Library/Developer"), false), "a Library folder is the person's own off the Mac");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use kairos_core::event::{Event, Kind, MAX_PATH_LEN};
 use kairos_core::exclude::Exclusions;
-use kairos_core::project::{loose_project, project_of, save_editor_folders, Project};
+use kairos_core::project::{editor_folders_version, loose_project, project_of, save_editor_folders, Project};
 use kairos_core::sources::{self, Found, Health};
 use serde_json::{Map, Value};
 
@@ -26,7 +26,8 @@ const HEALTH_EVERY: Duration = Duration::from_secs(3600);
 const PROJECT_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHED: usize = 1024;
 
-pub(crate) type Lookups = HashMap<PathBuf, (Instant, Option<Project>)>;
+// With the editor folders' version, as a folder just noted can name a project a lookup missed.
+pub(crate) type Lookups = HashMap<PathBuf, (Instant, u64, Option<Project>)>;
 
 fn save(path: &PathBuf, text: &str) {
     let tmp = path.with_extension("json.tmp");
@@ -37,17 +38,18 @@ fn save(path: &PathBuf, text: &str) {
 
 pub(crate) fn cached_project(cache: &mut Lookups, cwd: &PathBuf) -> Option<Project> {
     crate::blocked::note(cwd);
-    if let Some((_, p)) = cache.get(cwd).filter(|(at, _)| at.elapsed() < PROJECT_TTL) {
+    let version = editor_folders_version();
+    if let Some((_, _, p)) = cache.get(cwd).filter(|(at, v, _)| at.elapsed() < PROJECT_TTL && *v == version) {
         return p.clone();
     }
     if cache.len() >= MAX_CACHED {
-        cache.retain(|_, (at, _)| at.elapsed() < PROJECT_TTL);
+        cache.retain(|_, (at, _, _)| at.elapsed() < PROJECT_TTL);
         if cache.len() >= MAX_CACHED {
             cache.clear();
         }
     }
     let p = project_of(cwd);
-    cache.insert(cwd.clone(), (Instant::now(), p.clone()));
+    cache.insert(cwd.clone(), (Instant::now(), version, p.clone()));
     p
 }
 
@@ -258,9 +260,10 @@ pub fn spawn(
             }
             if sessions_saved.elapsed() >= SAVE_EVERY {
                 sessions.save();
-                save_editor_folders();
                 sessions_saved = Instant::now();
             }
+            // Writes only when a folder was added or seen again, and the hook reads the file for each prompt.
+            save_editor_folders();
             thread::sleep(EVERY);
         }
     });
@@ -387,6 +390,35 @@ mod tests {
         let inward = run(&a, &ab.join("src/x.rs"));
         assert!(inward.is_empty());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_project_only_an_agent_edit_names_is_passed_on_as_seen() {
+        let (base, _, ab) = repos("seen");
+        let ex = kairos_core::exclude::load(&base).unwrap();
+        let (watch, roots) = std::sync::mpsc::channel();
+        let mut cache = Lookups::new();
+        let kind = Kind::AgentEdit { session: "s".into(), path: ab.join("src/x.rs").to_string_lossy().into_owned(), added: 1, removed: 0 };
+        let e = event_of(Found { ts: 1.0, cwd: Some(base.clone()), kind }, "codex", &ex, &mut cache, &watch).unwrap();
+        assert_eq!(e.project.as_deref(), Some("ab"));
+        assert!(matches!(roots.try_recv(), Ok(Watch::Seen(root, id)) if root == ab && id == "ab"));
+        assert!(roots.try_recv().is_err(), "not watched");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_an_editor_just_opened_names_a_lookup_that_missed() {
+        let dir = std::env::temp_dir().join(format!("kairos-logs-opened-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let game = dir.join("mygame");
+        fs::create_dir_all(&game).unwrap();
+        let mut cache = Lookups::new();
+        assert_eq!(cached_project(&mut cache, &game), None);
+        let list = dir.join("editor-folders.json");
+        fs::write(&list, serde_json::to_string(&[(&game, crate::now())]).unwrap()).unwrap();
+        kairos_core::project::load_editor_folders(list);
+        assert_eq!(cached_project(&mut cache, &game).map(|p| p.id), Some("mygame".into()), "not the minute-old miss");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
