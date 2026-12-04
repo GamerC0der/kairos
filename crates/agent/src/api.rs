@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::Local;
-use kairos_core::project::{note_editor_folder, project_of};
+use kairos_core::project::{note_editor_folder, project_from_files, project_of};
 use kairos_core::wakatime::Upstream;
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -137,10 +137,11 @@ impl Ctx {
     }
 }
 
+// Git and project files only, as for testing windows: a folder once open in an editor would make any local app's page testing.
 fn project_for_port(excluded: &Excluded, port: u16) -> Option<String> {
     let pid = ports::listener_pid(port)?;
     let cwd = platform::process_cwd(pid).filter(|c| !excluded.covers(c))?;
-    project_of(&cwd).map(|project| project.id)
+    project_from_files(&cwd).map(|project| project.id)
 }
 
 pub fn spawn(ctx: Ctx, port: u16) {

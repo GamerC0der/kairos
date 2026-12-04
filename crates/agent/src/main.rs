@@ -129,7 +129,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     git::spawn(grx, gtx.clone(), tx.clone(), dir.clone(), excluded.clone());
     watch::spawn(wrx, wtx.clone(), tx.clone(), dir.clone(), gtx, excluded.clone());
     let sessions = Arc::new(Sessions::load(dir.join("sessions.json")));
-    kairos_core::project::load_editor_folders(dir.join("editor-folders.json"));
+    kairos_core::project::load_editor_folders(dir.join(kairos_core::project::EDITOR_FOLDERS_FILE));
     let shadow = Arc::new(Shadow::new()?);
     let bound = Arc::new(AtomicBool::new(false));
     kairos_core::sources::watch_changes();

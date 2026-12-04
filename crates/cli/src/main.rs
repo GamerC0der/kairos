@@ -106,6 +106,7 @@ fn run() -> Result<ExitCode> {
         }
         #[cfg(unix)]
         Some("hook") => {
+            load_editor_folders();
             hook::run();
             return Ok(ExitCode::SUCCESS);
         }
@@ -120,6 +121,7 @@ fn run() -> Result<ExitCode> {
         }
         Some("sources") => {
             let since: f64 = raw.get(1).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            load_editor_folders();
             for mut s in kairos_core::sources::all() {
                 s.restore(&serde_json::json!({ "since": since }));
                 for f in s.poll().into_iter().filter(|f| f.ts >= since) {
@@ -224,4 +226,9 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+// Projects named the way kairosd names them, folders open in an editor included.
+fn load_editor_folders() {
+    kairos_core::project::load_editor_folders(kairos_core::paths::data_dir().join(kairos_core::project::EDITOR_FOLDERS_FILE));
 }

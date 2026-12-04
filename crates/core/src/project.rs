@@ -168,6 +168,9 @@ fn unix_now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
+/// In kairosd's data folder.
+pub const EDITOR_FOLDERS_FILE: &str = "editor-folders.json";
+
 pub fn load_editor_folders(path: PathBuf) {
     let mut seen: Vec<(PathBuf, f64)> = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let now = unix_now();
@@ -177,15 +180,22 @@ pub fn load_editor_folders(path: PathBuf) {
     }
 }
 
+// Every project lookup takes the lock, so the file is written after it's let go.
 pub fn save_editor_folders() {
-    let Ok(mut e) = EDITOR.lock() else { return };
-    let (Some(path), true) = (e.path.clone(), e.changed) else { return };
-    let now = unix_now();
-    e.seen.retain(|(_, at)| now - at < FORGET_EDITOR_FOLDER_SECS);
-    let Ok(text) = serde_json::to_string(&e.seen) else { return };
-    let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, text).is_ok() && fs::rename(&tmp, &path).is_ok() {
+    let (path, text) = {
+        let Ok(mut e) = EDITOR.lock() else { return };
+        let (Some(path), true) = (e.path.clone(), e.changed) else { return };
+        let now = unix_now();
+        e.seen.retain(|(_, at)| now - at < FORGET_EDITOR_FOLDER_SECS);
+        let Ok(text) = serde_json::to_string(&e.seen) else { return };
         e.changed = false;
+        (path, text)
+    };
+    let tmp = path.with_extension("json.tmp");
+    if !(fs::write(&tmp, text).is_ok() && fs::rename(&tmp, &path).is_ok()) {
+        if let Ok(mut e) = EDITOR.lock() {
+            e.changed = true;
+        }
     }
 }
 
@@ -222,19 +232,28 @@ fn remember(folder: &Path, now: f64) {
     e.changed = true;
 }
 
-// Linux knows Documents and the rest only when its user-dirs file names them, and Windows may move them to OneDrive.
+// Linux knows Documents and the rest only when its user-dirs file names them, and Windows may move them to OneDrive. Synced
+// folders hold many projects too; Windows names the OneDrive ones in its environment.
 fn holders() -> Vec<PathBuf> {
     let home = dirs::home_dir();
-    let named = ["Documents", "Desktop", "Downloads"].into_iter().filter_map(|d| Some(home.as_ref()?.join(d)));
-    [home.clone(), dirs::document_dir(), dirs::desktop_dir(), dirs::download_dir()].into_iter().flatten().chain(named).collect()
+    let named = HOLDER_NAMES.iter().filter_map(|d| Some(home.as_ref()?.join(d)));
+    let onedrive = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].into_iter().filter(|_| cfg!(windows)).filter_map(std::env::var_os);
+    [home.clone(), dirs::document_dir(), dirs::desktop_dir(), dirs::download_dir()]
+        .into_iter()
+        .flatten()
+        .chain(named)
+        .chain(onedrive.map(PathBuf::from).filter(|p| p.is_absolute()))
+        .collect()
 }
+
+const HOLDER_NAMES: &[&str] = &["Documents", "Desktop", "Downloads", "OneDrive", "Dropbox", "Google Drive"];
 
 fn one_project(folder: &Path, holders: &[PathBuf]) -> bool {
     folder.file_name().is_some() && !holders.iter().any(|h| under(h, folder))
 }
 
-/// For a file an agent changed in a folder with no project: the folder right inside home, Documents, Desktop or Downloads
-/// that holds it, the way a folder right inside ~/Projects is one. None for a file directly in one of them or in a hidden
+/// For a file an agent changed in a folder with no project: the folder right inside home, Documents, Desktop, Downloads or
+/// a synced folder that holds it, the way a folder right inside ~/Projects is one. None for a file directly in one of them or in a hidden
 /// or tool folder.
 pub fn loose_project(dir: &Path) -> Option<Project> {
     let root = loose_root(dir, &holders())?;
@@ -436,7 +455,11 @@ mod tests {
         assert_eq!(root("/srv/app"), None, "outside home");
         if let Some(home) = dirs::home_dir() {
             assert!(super::holders().contains(&home.join("Documents")), "even when the system names no Documents folder");
+            assert!(super::holders().contains(&home.join("Dropbox")), "synced folders hold projects too");
         }
+        let synced = [home.clone(), home.join("OneDrive"), home.join("OneDrive/Documents")];
+        assert_eq!(loose_root(Path::new("/home/ada/OneDrive/game/src"), &synced), Some(home.join("OneDrive/game")));
+        assert_eq!(loose_root(Path::new("/home/ada/OneDrive/Documents/game"), &synced), Some(home.join("OneDrive/Documents/game")));
     }
 
     #[cfg(windows)]
