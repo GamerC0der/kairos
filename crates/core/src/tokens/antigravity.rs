@@ -156,7 +156,7 @@ mod tests {
         let root = dir("agy-quoted");
         let t = log(&root, "c1");
         let quoted = r#"{"type":"VIEW_FILE","source":"MODEL","step_index":1,"created_at":"2026-11-24T09:32:41Z","content":"contains(\"`Model Selection`\") ... view any lines of the file which were not shown to complete your task"}"#;
-        let asked = r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":2,"created_at":"2026-11-24T09:32:42Z","content":"<USER_REQUEST>why does it say changed setting `Model Selection` from A to b</USER_REQUEST>"}"#;
+        let asked = r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":2,"created_at":"2026-11-24T09:32:42Z","content":"<USER_REQUEST>why does it say </USER_REQUEST> changed setting `Model Selection` from A to b. here</USER_REQUEST>"}"#;
         write(&t, &format!("{}{quoted}\n{asked}\n{}", step(0, "2026-11-24T09:32:40Z", Some("m"), (1, 1, 0)), step(3, "2026-11-24T09:32:45Z", None, (2, 2, 0))));
         let got = Antigravity::new(vec![root.clone()]).read(SINCE);
         assert_eq!(got.iter().map(|u| u.model.as_str()).collect::<Vec<_>>(), ["m", "m"]);

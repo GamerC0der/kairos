@@ -58,7 +58,7 @@ fn request(content: &str) -> &str {
 // "The user changed setting `Model Selection` from A to B. ..." The person's own words come first and may quote anything.
 pub(crate) fn selected_model(content: &str) -> Option<String> {
     const SAID: &str = "changed setting `Model Selection` from ";
-    let after = content.find("</USER_REQUEST>").map_or(content, |i| &content[i..]);
+    let after = content.rfind("</USER_REQUEST>").map_or(content, |i| &content[i..]);
     let rest = &after[after.find(SAID)? + SAID.len()..];
     let rest = &rest[rest.find(" to ")? + 4..];
     let end = [rest.find(". "), rest.find('\n')].into_iter().flatten().min().unwrap_or(rest.len());
