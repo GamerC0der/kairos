@@ -337,9 +337,7 @@ pub fn credit_v11_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
 
 /// credit_v11 where an agent turn that names no project runs in every project, so an agent started outside the folder it
 /// works in is watched the same as one started inside it: editor time needs the person's own saves, and terminal, test and
-/// bridged seconds count only up to BRIDGE_WAIT_SECS after their last input, whichever project those windows show. And a
-/// save vouches for editor time during a turn only up to BRIDGE_WAIT_SECS after the person's last input, as those already
-/// do.
+/// bridged seconds count only up to BRIDGE_WAIT_SECS after their last input, whichever project those windows show.
 pub fn credit_v12(events: &[Event]) -> Vec<Credit> {
     credit_v12_with(events, &V6Params::default())
 }
@@ -371,7 +369,6 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &spans, &presence, &typed, params, v7, v10), filled);
     let in_project = |turn: Option<&str>, work: Option<&str>| turn == work || (v12 && turn.is_none());
     let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7, v12);
-    let editing = waited(editing, &turns, &input, v12, |turn, work| turn.is_none() || project_fits(work, turn, v7));
     let terminal = waited(of(CreditClass::Terminal), &turns, &input, v10, in_project);
     let testing = waited(of(CreditClass::Testing), &turns, &input, v10, in_project);
     let pauses = pause_windows(&ev, v7);

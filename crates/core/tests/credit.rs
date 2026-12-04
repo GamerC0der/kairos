@@ -694,11 +694,10 @@ fn pinned_v10_events() -> Vec<Event> {
 }
 
 // pinned_v10_events plus what only v12 reads: an agent started outside the project working while the person scrolls in
-// its editor, and a save that vouches only until half a minute after their last input.
+// its editor.
 fn pinned_v12_events() -> Vec<Event> {
     let mut events = pinned_v10_events();
     events.extend(outside_agent(8000.0));
-    events.extend(saved_then_watched(9000.0));
     events
 }
 
@@ -706,7 +705,7 @@ fn pinned_v12_events() -> Vec<Event> {
 fn stored_credit_is_pinned_to_the_revision() {
     let events = pinned_v12_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (12, "7104f64b23fbce5125155c29059fbad856070806e4844168c41b8216fabc6f95".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (12, "107e9baf5d36272f0ed5c3e0baabd498a9ac4055e868e04b5a31033cc73c0dc7".to_string()), "{out}");
 }
 
 fn secs_in(credits: &[Credit], class: CreditClass, lo: f64, hi: f64) -> f64 {
@@ -1800,19 +1799,6 @@ fn outside_agent(t0: f64) -> Vec<Event> {
     events
 }
 
-// o/r in the editor, an agent of o/r working from t0 + 30 to t0 + 600, the person saving a file at t0 + 100 and then
-// sitting still in front of it.
-fn saved_then_watched(t0: f64) -> Vec<Event> {
-    let quiet = "0".repeat(15);
-    let mut events = vec![focus(t0, Class::Editor, Some("o/r")), prompt_in(t0 + 30.0, "here", Some("o/r")), save(t0 + 100.0, "o/r")];
-    events.push(present_with(t0 + 60.0, &input_bits(t0 + 60.0, &active(t0, 60))));
-    events.push(present_with(t0 + 120.0, &input_bits(t0 + 120.0, &active(t0 + 60.0, 40))));
-    events.extend((3..=10).map(|m| t0 + 60.0 * f64::from(m)).map(|t| present_with(t, &quiet)));
-    events.push(reply_of(t0 + 600.0, "here", Some("o/r"), 0));
-    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
-    events
-}
-
 #[test]
 fn v12_an_agent_started_outside_the_project_gates_its_editor_time() {
     let events = outside_agent(0.0);
@@ -1825,13 +1811,6 @@ fn v12_an_agent_started_outside_the_project_gates_its_editor_time() {
     assert_eq!(Rule::parse("v12"), Some(Rule::V12));
     assert_eq!(Rule::V12.name(), "credit_v12");
     assert_eq!(Rule::V12.apply(&events), credit_v12(&events));
-}
-
-#[test]
-fn v12_a_save_vouches_only_until_half_a_minute_after_the_last_input() {
-    let events = saved_then_watched(0.0);
-    assert_eq!(secs_in(&credit_v11(&events), CreditClass::Editing, 30.0, 600.0), 190.0, "v11: the save vouches for two minutes after it");
-    assert_eq!(secs_in(&credit_v12(&events), CreditClass::Editing, 30.0, 600.0), 100.0, "v12: up to 30 s after the last input at 100");
 }
 
 // v10_watching_the_agent_from_a_terminal_earns_only_the_wait with the agent started outside o/r.
