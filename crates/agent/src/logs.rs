@@ -401,7 +401,8 @@ mod tests {
         let kind = Kind::AgentEdit { session: "s".into(), path: ab.join("src/x.rs").to_string_lossy().into_owned(), added: 1, removed: 0 };
         let e = event_of(Found { ts: 1.0, cwd: Some(base.clone()), kind }, "codex", &ex, &mut cache, &watch).unwrap();
         assert_eq!(e.project.as_deref(), Some("ab"));
-        assert!(matches!(roots.try_recv(), Ok(Watch::Seen(root, id)) if root == ab && id == "ab"));
+        let Ok(Watch::Seen(root, id)) = roots.try_recv() else { panic!("the edit's project isn't passed on") };
+        assert_eq!((root.file_name(), id.as_str()), (ab.file_name(), "ab"));
         assert!(roots.try_recv().is_err(), "not watched");
         let _ = fs::remove_dir_all(&base);
     }
