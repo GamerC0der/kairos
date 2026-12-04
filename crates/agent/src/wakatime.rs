@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -27,6 +27,8 @@ const PARK_AFTER: u32 = 4;
 /// wakatime-cli sends at most a few dozen at once; more than this is a plugin gone wrong.
 const MAX_HEARTBEATS: usize = 1000;
 const MAX_TEXT: usize = 100;
+/// An editor sends its write heartbeat within moments of writing the file.
+const SAVED_SECS: f64 = 10.0;
 
 /// Keeps the WakaTime config Kairos holds pointed at Kairos when another setup or a plugin's sign-in changes it, so
 /// heartbeats keep coming here and go on with whatever was written. While another program has the API port (`bound` is
@@ -183,12 +185,19 @@ fn heartbeat(
         language: text("language"),
         category: text("category"),
         path,
-        write,
+        write: write && !unchanged(entity, at),
         ai_lines: lines("ai_line_changes"),
         human_lines: lines("human_line_changes"),
         cursor: (cursor != Cursor::default()).then_some(cursor),
     };
     Ok(Some(Event::new(now(), found.map(|(proj, _)| proj.id), kind)))
+}
+
+// VS Code's plugin sends a write heartbeat for the file in front whatever VS Code saved (its settings, another tab), so a
+// file last changed on disk more than SAVED_SECS before it wasn't the one saved.
+fn unchanged(file: Option<&Path>, at: f64) -> bool {
+    let changed = file.and_then(|f| f.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok());
+    changed.is_some_and(|c| c.as_secs_f64() < at - SAVED_SECS)
 }
 
 /// The folders the editor plugins have open: wakatime-cli counts the slashes in the folder it named the project after.
@@ -472,6 +481,25 @@ mod tests {
         let (events, answers) = heartbeats(&Value::Array(many), None, Via::Relay, project, |_| None, &Exclusions::default());
         assert_eq!(events.len(), MAX_HEARTBEATS);
         assert_eq!(answers.iter().filter(|a| a[1] == 400).count(), 2);
+    }
+
+    #[test]
+    fn a_write_heartbeat_for_a_file_unchanged_on_disk_is_no_save() {
+        let dir = std::env::temp_dir().join(format!("kairos-waka-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.md");
+        std::fs::write(&file, "# notes\n").unwrap();
+        let changed = 1_700_000_000.0;
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs_f64(changed)).unwrap();
+        let saved = |entity: &Path, at: f64| {
+            let body = json!({ "entity": entity.to_string_lossy(), "type": "file", "time": at, "is_write": true });
+            let (events, _) = heartbeats(&body, None, Via::Relay, |_| None, |_| None, &Exclusions::default());
+            matches!(events[0].kind, Kind::Heartbeat { write: true, .. })
+        };
+        assert!(saved(&file, changed + 1.0));
+        assert!(!saved(&file, changed + 80.0), "VS Code saved its settings with notes.md in front");
+        assert!(saved(&dir.join("gone.md"), changed + 80.0), "nothing on disk says otherwise");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
