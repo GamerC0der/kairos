@@ -218,6 +218,19 @@ api_key = {{ k }}</pre>
     </form>
   </section>
   {% endif %}
+  <section id="badge">
+    <h2>Badge</h2>
+    <form class="card px form" method="post" action="/settings/badge" id="badgeform" data-src="/@{{ profile.username }}/badge.svg" data-url="{{ base.public_url }}/@{{ profile.username }}">
+      <input type="hidden" name="csrf" value="{{ base.csrf }}">
+      <p class="muted">Show your focus time in a README.{% if !profile.is_public %} It only shows to others once your profile is public.{% endif %}</p>
+      <p><img id="badgeimg" src="/@{{ profile.username }}/badge.svg" alt="Your Kairos badge"></p>
+      <label>Label<input type="text" name="label" value="{{ badge.0 }}" required maxlength="32"></label>
+      <label>Time<select name="range">{% for r in ranges %}<option value="{{ r.0 }}"{% if r.0 == badge.1 %} selected{% endif %}>{{ r.1 }}</option>{% endfor %}</select></label>
+      <label>Project<select name="project"><option value="">All projects</option>{% for p in projects %}{% if !p.hidden %}<option>{{ p.id }}</option>{% endif %}{% endfor %}</select></label>
+      <label>Markdown<input type="text" id="badgemd" readonly></label>
+      <button class="btn px">Save</button>
+    </form>
+  </section>
 {% endblock %}
 
 {% block scripts %}

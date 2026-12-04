@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::pages::{ago, os_name};
+use super::badge::RANGES;
 use super::{Base, Ctx};
 use crate::accounts::{self, check_username};
 use crate::aliases::{self, canon_projects};
@@ -77,6 +78,8 @@ struct SettingsPage {
     self_delete: bool,
     tokens: tokens::Settings,
     token_data: bool,
+    badge: (String, String),
+    ranges: [(&'static str, &'static str, u64); 4],
 }
 
 const NOTICES: &[(&str, &str)] = &[
@@ -87,6 +90,7 @@ const NOTICES: &[(&str, &str)] = &[
     ("tokens_on", "Token stats are on. Your devices start sending them within a few minutes."),
     ("tokens_saved", "Token stats saved."),
     ("tokens_off", "Token stats are off."),
+    ("badge", "Badge saved."),
     ("tokens_deleted", "Token stats are off, and the ones Kairos had are deleted."),
 ];
 
@@ -157,6 +161,7 @@ async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Optio
         .map(|r| KeyInfo { prefix: r.get(0), created: r.get(1), last_used: r.get(2) });
     let token_settings = tokens::settings(&c, s.user.id).await?;
     let token_data = tokens::any(&c, s.user.id, None).await?;
+    let b = c.query_one("SELECT badge_label, badge_range FROM users WHERE id = $1", &[&s.user.id]).await?;
     let page = SettingsPage {
         base: Base::new(st, ctx, "Settings · Kairos"),
         profile,
@@ -171,6 +176,8 @@ async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Optio
         self_delete: st.config.self_delete,
         tokens: token_settings,
         token_data,
+        badge: (b.get(0), b.get(1)),
+        ranges: RANGES,
     };
     Ok((status, axum::response::Html(page.render()?)).into_response())
 }
@@ -264,6 +271,23 @@ pub async fn tokens(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<T
     };
     tx.commit().await?;
     Ok(Redirect::to(&format!("/settings?done={what}#tokens")).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct BadgeForm {
+    csrf: String,
+    label: String,
+    range: String,
+}
+
+pub async fn badge(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Form(f): Form<BadgeForm>) -> Res<Response> {
+    s.check_csrf(&f.csrf)?;
+    let label = clean(&f.label, 32);
+    if label.is_empty() || !RANGES.iter().any(|r| r.0 == f.range) {
+        return show(&st, &ctx, &s, StatusCode::BAD_REQUEST, None, Some("Give the badge a label and pick a time.".into()), None).await;
+    }
+    st.pool.get().await?.execute("UPDATE users SET badge_label = $2, badge_range = $3 WHERE id = $1", &[&s.user.id, &label, &f.range]).await?;
+    Ok(Redirect::to("/settings?done=badge#badge").into_response())
 }
 
 #[derive(Deserialize)]
