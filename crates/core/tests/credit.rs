@@ -1,6 +1,6 @@
 use kairos_core::credit::{
     agent_runtime, agent_turns, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
-    credit_v9, credit_v9_with, credit_v10, credit_v11, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
+    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
     V6Params, FILL_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
 use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, GENESIS};
@@ -693,11 +693,20 @@ fn pinned_v10_events() -> Vec<Event> {
     events
 }
 
+// pinned_v10_events plus what only v12 reads: an agent started outside the project working while the person scrolls in
+// its editor, and a save that vouches only until half a minute after their last input.
+fn pinned_v12_events() -> Vec<Event> {
+    let mut events = pinned_v10_events();
+    events.extend(outside_agent(8000.0));
+    events.extend(saved_then_watched(9000.0));
+    events
+}
+
 #[test]
 fn stored_credit_is_pinned_to_the_revision() {
-    let events = pinned_v10_events();
+    let events = pinned_v12_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (11, "a9682483b71c6ca5c1553b32ff5fa33ad5033a9d5aa2e54e2e98f73e08377088".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (12, "7104f64b23fbce5125155c29059fbad856070806e4844168c41b8216fabc6f95".to_string()), "{out}");
 }
 
 fn secs_in(credits: &[Credit], class: CreditClass, lo: f64, hi: f64) -> f64 {
@@ -723,7 +732,7 @@ fn v9_is_the_live_rule() {
     assert_eq!(Rule::V8.name(), "credit_v8");
     assert_eq!(Rule::parse("v9"), Some(Rule::V9));
     assert_eq!(Rule::V9.name(), "credit_v9");
-    assert_eq!(Rule::CURRENT, Rule::V11);
+    assert_eq!(Rule::CURRENT, Rule::V12);
     let events = vec![focus(0.0, Class::Editor, Some("o/r")), present(60.0), present(120.0)];
     assert_eq!(Rule::V6.apply(&events), credit_v6(&events));
     assert_eq!(credit_v6_with(&events, &V6Params::default()), credit_v6(&events));
@@ -1774,4 +1783,78 @@ fn v11_says_which_labels_a_late_event_can_change() {
     assert_eq!((credit, agent), (h - reach, h + 5.0), "an edit at 5h is within FILL_SECS of the prompt at h, but not of the one at 0, which ended at h");
     assert_eq!(unsettled_labels(&events, 6.0 * h).0, f64::INFINITY, "everything before is settled, and the named prompt has a project");
     assert_eq!(unsettled_labels(&events, 20.25 * h).0, 20.0 * h - reach, "a turn open at the new events");
+}
+
+fn save(ts: f64, project: &str) -> Event {
+    let kind = Kind::Heartbeat { at: ts, editor: Some("vscode".into()), language: None, category: None, path: Some("a.rs".into()), write: true, ai_lines: None, human_lines: None, cursor: None };
+    ev(ts, Some(project), kind)
+}
+
+// o/r open in the editor, the person scrolling it every second for ten minutes, while an agent started in their home folder
+// (no project) works from t0 + 30 to t0 + 600.
+fn outside_agent(t0: f64) -> Vec<Event> {
+    let mut events = vec![focus(t0, Class::Editor, Some("o/r"))];
+    events.extend((1..=10).map(|m| t0 + 60.0 * f64::from(m)).map(|t| present_with(t, &"f".repeat(15))));
+    events.extend([prompt_in(t0 + 30.0, "home", None), reply_of(t0 + 600.0, "home", None, 0)]);
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    events
+}
+
+// o/r in the editor, an agent of o/r working from t0 + 30 to t0 + 600, the person saving a file at t0 + 100 and then
+// sitting still in front of it.
+fn saved_then_watched(t0: f64) -> Vec<Event> {
+    let quiet = "0".repeat(15);
+    let mut events = vec![focus(t0, Class::Editor, Some("o/r")), prompt_in(t0 + 30.0, "here", Some("o/r")), save(t0 + 100.0, "o/r")];
+    events.push(present_with(t0 + 60.0, &input_bits(t0 + 60.0, &active(t0, 60))));
+    events.push(present_with(t0 + 120.0, &input_bits(t0 + 120.0, &active(t0 + 60.0, 40))));
+    events.extend((3..=10).map(|m| t0 + 60.0 * f64::from(m)).map(|t| present_with(t, &quiet)));
+    events.push(reply_of(t0 + 600.0, "here", Some("o/r"), 0));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    events
+}
+
+#[test]
+fn v12_an_agent_started_outside_the_project_gates_its_editor_time() {
+    let events = outside_agent(0.0);
+    assert_eq!(secs_in(&credit_v11(&events), CreditClass::Editing, 30.0, 600.0), 570.0, "v11: an agent with no project gates nothing");
+    assert_eq!(secs_in(&credit_v12(&events), CreditClass::Editing, 30.0, 600.0), 0.0, "scrolling while it works is watching");
+    let mut saved = events.clone();
+    saved.push(save(200.0, "o/r"));
+    saved.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    assert!(secs_in(&credit_v12(&saved), CreditClass::Editing, 30.0, 600.0) >= 200.0, "a save of their own still vouches for it");
+    assert_eq!(Rule::parse("v12"), Some(Rule::V12));
+    assert_eq!(Rule::V12.name(), "credit_v12");
+    assert_eq!(Rule::V12.apply(&events), credit_v12(&events));
+}
+
+#[test]
+fn v12_a_save_vouches_only_until_half_a_minute_after_the_last_input() {
+    let events = saved_then_watched(0.0);
+    assert_eq!(secs_in(&credit_v11(&events), CreditClass::Editing, 30.0, 600.0), 190.0, "v11: the save vouches for two minutes after it");
+    assert_eq!(secs_in(&credit_v12(&events), CreditClass::Editing, 30.0, 600.0), 100.0, "v12: up to 30 s after the last input at 100");
+}
+
+// v10_watching_the_agent_from_a_terminal_earns_only_the_wait with the agent started outside o/r.
+#[test]
+fn v12_watching_an_agent_with_no_project_from_a_terminal_earns_only_the_wait() {
+    let quiet = "0".repeat(15);
+    let events = vec![
+        focus(0.0, Class::Terminal, Some("o/r")),
+        present_with(60.0, &input_bits(60.0, &active(0.0, 30))),
+        prompt_in(30.0, "home", None),
+        present_with(120.0, &quiet),
+        present_with(180.0, &quiet),
+        reply_of(600.0, "home", None, 0),
+    ];
+    assert_eq!(secs_by(&credit_v11(&events), CreditClass::Terminal, Some("o/r")), 180.0);
+    assert_eq!(secs_by(&credit_v12(&events), CreditClass::Terminal, Some("o/r")), 60.0);
+}
+
+// Nobody using an agent gets the same credit as before.
+#[test]
+fn v12_changes_nothing_without_an_agent() {
+    let mut events = vec![focus(0.0, Class::Editor, Some("o/r")), save(100.0, "o/r"), focus(300.0, Class::Terminal, Some("o/r"))];
+    events.extend((1..=10).map(|m| 60.0 * f64::from(m)).map(|t| present_with(t, &"f".repeat(15))));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    assert_eq!(credit_v12(&events), credit_v11(&events));
 }

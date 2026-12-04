@@ -84,7 +84,7 @@ impl CreditClass {
 
 /// Bump it whenever the live rule (`Rule::CURRENT`), `agent_turns` or the server's span and day building would store something different (a test
 /// pins the output): a server rebuilds every user stored under an older revision when it starts.
-pub const REVISION: i32 = 11;
+pub const REVISION: i32 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -98,10 +98,11 @@ pub enum Rule {
     V9,
     V10,
     V11,
+    V12,
 }
 
 impl Rule {
-    pub const CURRENT: Rule = Rule::V11;
+    pub const CURRENT: Rule = Rule::V12;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -115,6 +116,7 @@ impl Rule {
             Rule::V9 => "credit_v9",
             Rule::V10 => "credit_v10",
             Rule::V11 => "credit_v11",
+            Rule::V12 => "credit_v12",
         }
     }
 
@@ -130,6 +132,7 @@ impl Rule {
             "v9" => Some(Rule::V9),
             "v10" => Some(Rule::V10),
             "v11" => Some(Rule::V11),
+            "v12" => Some(Rule::V12),
             _ => None,
         }
     }
@@ -146,6 +149,7 @@ impl Rule {
             Rule::V9 => credit_v9(events),
             Rule::V10 => credit_v10(events),
             Rule::V11 => credit_v11(events),
+            Rule::V12 => credit_v12(events),
         }
     }
 }
@@ -267,7 +271,7 @@ pub fn credit_v6(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v6_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, false, false, false, false, false)
+    credit_with(events, params, false, false, false, false, false, false)
 }
 
 /// credit_v6 made causal, so credit at a time depends only on events shortly after it and a bounded time before: a turn
@@ -279,7 +283,7 @@ pub fn credit_v7(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v7_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, false, false, false, false)
+    credit_with(events, params, true, false, false, false, false, false)
 }
 
 /// credit_v7 with what proves the person edited by hand while an agent runs taken from their editor: a file it saved (the
@@ -294,7 +298,7 @@ pub fn credit_v8(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v8_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, false, false, false)
+    credit_with(events, params, true, true, false, false, false, false)
 }
 
 /// credit_v8 where an agent app window that shows many projects fits the prompts typed in it: one whose log says the person
@@ -305,7 +309,7 @@ pub fn credit_v9(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v9_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, false, false)
+    credit_with(events, params, true, true, true, false, false, false)
 }
 
 /// credit_v9 where watching the agent work earns nothing in a terminal or test window either: while a turn runs in the
@@ -316,7 +320,7 @@ pub fn credit_v10(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v10_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, false)
+    credit_with(events, params, true, true, true, true, false, false)
 }
 
 /// credit_v10 with the typing, answering and reading of an agent event that names no project labeled with the one its
@@ -328,10 +332,23 @@ pub fn credit_v11(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v11_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true)
+    credit_with(events, params, true, true, true, true, true, false)
 }
 
-fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool) -> Vec<Credit> {
+/// credit_v11 where an agent turn that names no project runs in every project, so an agent started outside the folder it
+/// works in is watched the same as one started inside it: editor time needs the person's own saves, and terminal, test and
+/// bridged seconds count only up to BRIDGE_WAIT_SECS after their last input, whichever project those windows show. And a
+/// save vouches for editor time during a turn only up to BRIDGE_WAIT_SECS after the person's last input, as those already
+/// do.
+pub fn credit_v12(events: &[Event]) -> Vec<Credit> {
+    credit_v12_with(events, &V6Params::default())
+}
+
+pub fn credit_v12_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
+    credit_with(events, params, true, true, true, true, true, true)
+}
+
+fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool) -> Vec<Credit> {
     let mut ev: Vec<&Event> = events.iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     let labels = if v11 { fills(&ev) } else { ev.iter().map(|e| e.project.as_deref()).collect() };
@@ -346,15 +363,17 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     let input = typing_base(&presents, &presence);
     let typed = if v9 { typed_in_apps(&ev, &spans, &input) } else { Typed::new() };
     let turns = running_turns(&ev, params, v7);
-    let evidence = if v8 { editor_evidence(&ev, &turns, params) } else { edit_evidence(&ev, &turns, params, v7) };
+    let evidence = if v8 { editor_evidence(&ev, &turns, params, v12) } else { edit_evidence(&ev, &turns, params, v7) };
     let v5 = presence_credits(&focus, &presence, class_v5);
     let of = |class: CreditClass| -> Vec<Credit> { v5.iter().filter(|c| c.class == class).cloned().collect() };
     let (typing, typing_l) = by_own_and_label(typing_credits_v6(&ev, &labels, &spans, &input, &typed, params, v7), filled);
     let (answers, answers_l) = by_own_and_label(answered_credits(&ev, &labels, &spans, &presence, &typed, params, v7), filled);
     let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &spans, &presence, &typed, params, v7, v10), filled);
-    let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7);
-    let terminal = waited(of(CreditClass::Terminal), &turns, &input, v10);
-    let testing = waited(of(CreditClass::Testing), &turns, &input, v10);
+    let in_project = |turn: Option<&str>, work: Option<&str>| turn == work || (v12 && turn.is_none());
+    let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7, v12);
+    let editing = waited(editing, &turns, &input, v12, |turn, work| turn.is_none() || project_fits(work, turn, v7));
+    let terminal = waited(of(CreditClass::Terminal), &turns, &input, v10, in_project);
+    let testing = waited(of(CreditClass::Testing), &turns, &input, v10, in_project);
     let pauses = pause_windows(&ev, v7);
     // The same seconds as `credited`: which credit owns a second never depends on its project.
     let labeled = filled.then(|| {
@@ -362,7 +381,7 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     });
     let credited = without(resolve(vec![typing, answers, editing, terminal, testing, reading]), &pauses);
     let out = if v8 {
-        bridged(credited, &spans, &pauses, &input, &turns, &evidence, params.edit_evidence_secs)
+        bridged(credited, &spans, &pauses, &input, &turns, &evidence, params.edit_evidence_secs, v12)
     } else {
         credited
     };
@@ -419,10 +438,10 @@ fn relabel(credits: Vec<Credit>, labeled: &[Credit]) -> Vec<Credit> {
     merged
 }
 
-/// credit_v10: the seconds of `list` while a turn runs in their project and the person's last input is more than
-/// BRIDGE_WAIT_SECS back are taken out.
-fn waited(list: Vec<Credit>, turns: &[Running], input: &[Interval], v10: bool) -> Vec<Credit> {
-    if !v10 {
+/// credit_v10: the seconds of `list` while a turn runs in their project (`runs_in(turn's, credit's)`) and the person's
+/// last input is more than BRIDGE_WAIT_SECS back are taken out.
+fn waited(list: Vec<Credit>, turns: &[Running], input: &[Interval], on: bool, runs_in: impl Fn(Option<&str>, Option<&str>) -> bool) -> Vec<Credit> {
+    if !on {
         return list;
     }
     let recent = union(input.iter().map(|&(s, e)| (s, e + BRIDGE_WAIT_SECS)).collect());
@@ -430,7 +449,7 @@ fn waited(list: Vec<Credit>, turns: &[Running], input: &[Interval], v10: bool) -
     let mut out = Vec::with_capacity(list.len());
     for c in list {
         let holes = blocked.entry(c.project.clone()).or_insert_with(|| {
-            let running = union(turns.iter().filter(|t| t.project == c.project.as_deref()).map(|t| (t.from, t.until)).collect());
+            let running = union(turns.iter().filter(|t| runs_in(t.project, c.project.as_deref())).map(|t| (t.from, t.until)).collect());
             minus(&running, &recent)
         });
         out.extend(without(vec![c], holes));
@@ -556,6 +575,7 @@ fn bridged(
     turns: &[Running],
     evidence: &[(f64, Option<&str>)],
     reach: f64,
+    v12: bool,
 ) -> Vec<Credit> {
     let mut by_project: BTreeMap<&str, Vec<Interval>> = BTreeMap::new();
     for c in &credited {
@@ -569,7 +589,7 @@ fn bridged(
         let windows = |class: fn(Class) -> bool| union(spans.iter().filter(|s| class(s.class) && s.project == Some(project)).map(|s| (s.start, s.end)).collect());
         let home = windows(is_work);
         let active = meet(&home, input);
-        let running = union(turns.iter().filter(|t| t.project == Some(project)).map(|t| (t.from, t.until)).collect());
+        let running = union(turns.iter().filter(|t| t.project == Some(project) || (v12 && t.project.is_none())).map(|t| (t.from, t.until)).collect());
         let vouched = union(evidence.iter().filter(|x| x.1 == Some(project)).map(|x| (x.0 - reach, x.0 + reach)).collect());
         let gated = minus(&meet(&windows(|c| c == Class::Editor), &running), &vouched);
         let blocked = union([minus(&running, &recent), gated].concat());
@@ -975,7 +995,7 @@ fn edit_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params, v7:
 // credit_v8's: a file the person's editor saved, unless an agent edited that file nearby (the editor saving its change), or
 // the plugin put the new lines down to AI, or an agent that saves through the editor was running in that project and the
 // plugin didn't see the person type new lines.
-fn editor_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params) -> Vec<(f64, Option<&'a str>)> {
+fn editor_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params, v12: bool) -> Vec<(f64, Option<&'a str>)> {
     let agent_edits: Vec<(f64, Option<&str>, &str)> = ev
         .iter()
         .filter_map(|e| match &e.kind {
@@ -1001,7 +1021,7 @@ fn editor_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params) -
         let in_editor = turns
             .iter()
             .take_while(|t| t.from <= *at)
-            .any(|t| t.until > *at && project_fits(project, t.project, true) && t.harness.is_some_and(|h| IN_EDITOR.contains(&h)));
+            .any(|t| t.until > *at && (project_fits(project, t.project, true) || (v12 && t.project.is_none())) && t.harness.is_some_and(|h| IN_EDITOR.contains(&h)));
         if !agent && (typed || !in_editor) {
             out.push((*at, project));
         }
@@ -1010,7 +1030,7 @@ fn editor_evidence<'a>(ev: &[&'a Event], turns: &[Running], params: &V6Params) -
     out
 }
 
-fn editing_credits_v6(edits: Vec<Credit>, turns: &[Running], evidence: &[(f64, Option<&str>)], reach: f64, v7: bool) -> Vec<Credit> {
+fn editing_credits_v6(edits: Vec<Credit>, turns: &[Running], evidence: &[(f64, Option<&str>)], reach: f64, v7: bool, v12: bool) -> Vec<Credit> {
     let busy = union(turns.iter().map(|t| (t.from, t.until)).collect());
     let mut out = Vec::new();
     for c in edits {
@@ -1023,7 +1043,7 @@ fn editing_credits_v6(edits: Vec<Credit>, turns: &[Running], evidence: &[(f64, O
             turns
                 .iter()
                 .take_while(|t| t.from < c.end)
-                .filter(|t| t.until > c.start && project_fits(project, t.project, v7))
+                .filter(|t| t.until > c.start && (project_fits(project, t.project, v7) || (v12 && t.project.is_none())))
                 .map(|t| (t.from.max(c.start), t.until.min(c.end)))
                 .collect(),
         );

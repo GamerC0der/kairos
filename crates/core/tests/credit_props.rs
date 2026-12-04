@@ -853,6 +853,45 @@ fn credit_v11_never_panics_or_hangs() {
     }
 }
 
+// credit_v12 only takes seconds away from credit_v11: every second it credits, credit_v11 credited too.
+#[test]
+fn credit_v12_credits_no_second_credit_v11_did_not() {
+    let mut taken = 0.0;
+    for p in [PARENT, Profile { hostile: true, ..PARENT }, FULL] {
+        let r = run_cases("v12_only_less", 300, 400, p, |ev, _| {
+            let all = |c: &[Credit]| norm(c.iter().map(|c| (c.start, c.end)).collect());
+            let (old, new) = (all(&run(ev, Rule::V11)?), all(&run(ev, Rule::V12)?));
+            let extra = measure(&minus(&new, &old));
+            if extra > TOL {
+                return Err(format!("credit_v12 credited {extra:.3} s credit_v11 did not"));
+            }
+            taken += measure(&minus(&old, &new));
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+    assert!(taken > 0.0, "no case had credit that credit_v12 took away");
+}
+
+#[test]
+fn credit_v12_never_panics_or_hangs() {
+    for p in [PARENT, Profile { hostile: true, ..PARENT }, Profile { hostile: true, wild: true, ..PARENT }] {
+        let r = run_cases("v12_never_panics", 300, 400, p, |ev, _| {
+            for c in run(ev, Rule::V12)? {
+                if !(c.start.is_finite() && c.end.is_finite() && c.end > c.start) {
+                    return Err(format!("bad credit {c:?}"));
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+}
+
 #[test]
 fn the_generator_reaches_every_credit_path() {
     for rule in RULES {
