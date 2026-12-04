@@ -89,7 +89,8 @@ pub enum Via {
 /// filed under the project of the file, else of the folder their session ran in (`session`), and
 /// dropped when that folder is excluded. Editor heartbeats only count when relayed. Heartbeats for
 /// files in an excluded folder are answered as stored, so wakatime-cli doesn't queue them again, and
-/// dropped.
+/// dropped. A relayed agent heartbeat from an excluded folder still reaches Hackatime, so only its
+/// time is kept, for program reads that add Hackatime time to leave it out.
 pub fn heartbeats(
     body: &Value,
     user_agent: Option<&str>,
@@ -132,8 +133,12 @@ fn heartbeat(
         return Ok(None);
     }
     let ran_in = h.get("ai_session").and_then(Value::as_str).filter(|_| agent).and_then(session);
+    let excluded = || {
+        let kind = Kind::AiHeartbeat { at, sent: true, agent: None, path: None, language: None, write: false, ai_lines: None };
+        Ok((agent && via == Via::Relay).then(|| Event::new(now(), None, kind)))
+    };
     if ran_in.as_deref().is_some_and(|cwd| ex.covers(cwd)) {
-        return Ok(None);
+        return excluded();
     }
     let text = |k: &str| {
         let s: String = h.get(k)?.as_str()?.trim().chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect();
@@ -142,7 +147,7 @@ fn heartbeat(
     let file = h.get("type").and_then(Value::as_str).is_none_or(|t| t == "file");
     let entity = h.get("entity").and_then(Value::as_str).filter(|_| file).map(Path::new).filter(|p| p.is_absolute());
     if entity.is_some_and(|p| ex.covers(p)) {
-        return Ok(None);
+        return excluded();
     }
     let found = entity.and_then(|p| Some((project(p)?, p)));
     let path = found
@@ -449,7 +454,13 @@ mod tests {
         let (relayed, _) = heartbeats(&body, None, Via::Relay, project, ran_in, &ex);
         assert!(matches!(relayed[0].kind, Kind::Heartbeat { write: true, .. }));
         assert!(relayed[1..].iter().all(|e| matches!(e.kind, Kind::AiHeartbeat { sent: true, .. })));
-        assert_eq!(relayed.len(), 4);
+        let bare = |at| Kind::AiHeartbeat { at, sent: true, agent: None, path: None, language: None, write: false, ai_lines: None };
+        assert_eq!(
+            kinds(&relayed)[3..5],
+            [(None, &bare(4.0)), (None, &bare(5.0))],
+            "Hackatime still gets a session's heartbeats from an excluded folder, so their times alone are kept"
+        );
+        assert_eq!(relayed.len(), 6);
     }
 
     #[test]
@@ -505,6 +516,15 @@ mod tests {
         assert_eq!(answers[0], json!([{ "data": { "id": "0", "time": 1.0 } }, 201]));
         let all = serde_json::to_string(&events).unwrap();
         assert!(!all.contains("keys.rs"), "{all}");
+
+        let ua = "wakatime/v1.0 (linux) claude-code/2.1.0";
+        let agent = json!([{ "entity": abs("/w/kairos/secret/keys.rs"), "type": "file", "time": 7.0, "ai_session": "s1", "user_agent": ua, "language": "Rust" }]);
+        let (shadow, _) = heartbeats(&agent, None, Via::Shadow, project, |_| None, &ex);
+        assert!(shadow.is_empty(), "a shadow heartbeat never reaches Hackatime");
+        let (relayed, _) = heartbeats(&agent, None, Via::Relay, project, |_| None, &ex);
+        let all = serde_json::to_string(&relayed).unwrap();
+        assert!(!all.contains("keys.rs") && !all.contains("Rust") && !all.contains("claude"), "{all}");
+        assert!(matches!(&relayed[..], [Event { project: None, kind: Kind::AiHeartbeat { at, sent: true, .. }, .. }] if *at == 7.0));
     }
 
     #[test]
