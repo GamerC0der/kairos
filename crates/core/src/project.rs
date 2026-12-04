@@ -44,7 +44,12 @@ fn project_in(path: &Path, home: Option<&Path>, open: impl Fn(&Path) -> Option<P
         if let Some((p, true)) = plain {
             return Some(p);
         }
-        return open(start).into_iter().chain(plain.map(|(p, _)| p)).max_by_key(|p| p.root.components().count());
+        let open = open(start);
+        // Inside a folder the editor has open, a code folder's subfolder (mygame/src/utils) is part of it. It wins only when
+        // the open folder is that code folder (~/Projects open, a project in it).
+        let same = |a: &Path, b: &Path| under(a, b) && under(b, a);
+        let plain = plain.map(|(p, _)| p).filter(|p| open.as_ref().is_none_or(|o| !under(&p.root, &o.root) || p.root.parent().is_some_and(|up| same(up, &o.root))));
+        return open.into_iter().chain(plain).max_by_key(|p| p.root.components().count());
     };
     let id = git_config(root)
         .and_then(|c| fs::read_to_string(c).ok())
@@ -385,7 +390,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("kairos-editor-folders-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let home = base.join("home");
-        for dir in ["Documents/mygame/src", "Projects/school/site", "Projects/marked/app", "Projects/foo", "repo/.git", "repo/web", "loose"] {
+        for dir in ["Documents/mygame/src/utils", "Projects/school/site", "Projects/marked/app", "Projects/foo", "repo/.git", "repo/web", "loose"] {
             fs::create_dir_all(home.join(dir)).unwrap();
         }
         fs::write(home.join("Projects/marked/Cargo.toml"), "").unwrap();
@@ -401,6 +406,7 @@ mod tests {
         ];
         let at = |p: &Path| project_in(p, Some(&home), |s| opened_in_editor(s, &open)).map(|p| (p.id, p.root));
         assert_eq!(at(&home.join("Documents/mygame/src")), Some(("mygame".into(), home.join("Documents/mygame"))));
+        assert_eq!(at(&home.join("Documents/mygame/src/utils")), Some(("mygame".into(), home.join("Documents/mygame"))), "a code folder inside it");
         assert_eq!(at(&home.join("Projects/school/site")), Some(("site".into(), home.join("Projects/school/site"))), "before the code folder rule");
         assert_eq!(at(&home.join("Projects/marked/app")), Some(("marked".into(), home.join("Projects/marked"))), "a marker file first");
         assert_eq!(at(&home.join("repo/web")), Some(("repo".into(), home.join("repo"))), "git first");
