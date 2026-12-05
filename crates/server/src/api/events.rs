@@ -136,7 +136,7 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     let mut c = st.pool.get().await?;
     let tx = c.transaction().await?;
     let r = tx
-        .query_opt("SELECT head, event_count, last_event_ts FROM devices WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", &[&dev.id])
+        .query_opt("SELECT head, event_count, last_event_ts FROM devices WHERE id = $1 AND revoked_at IS NULL FOR NO KEY UPDATE", &[&dev.id])
         .await?
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "unknown or revoked device token"))?;
     let (head, count, last_ts): (Option<String>, i64, Option<f64>) = (r.get(0), r.get(1), r.get(2));
