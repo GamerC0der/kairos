@@ -1,14 +1,20 @@
 (() => {
-  const form = document.getElementById('badgeform');
-  if (!form) return;
+  const box = document.getElementById('badgeform');
+  if (!box) return;
   const md = document.getElementById('badgemd');
+  const pick = (name) => box.querySelector(`[name=${name}]`).value;
   const draw = () => {
-    const f = Object.fromEntries(new FormData(form));
-    const q = f.project ? `?project=${encodeURIComponent(f.project)}` : '';
-    md.value = `[![Kairos](${form.dataset.url}/badge.svg${q})](${form.dataset.url}${f.project ? `/p/${f.project}` : ''})`;
-    document.getElementById('badgeimg').src = `${form.dataset.src}?${new URLSearchParams({ project: f.project, label: f.label, range: f.range })}`;
+    const project = pick('project');
+    const range = pick('range');
+    const q = new URLSearchParams();
+    if (project) q.set('project', project);
+    if (range !== 'all') q.set('range', range);
+    const query = q.toString() ? `?${q}` : '';
+    const page = project ? `${box.dataset.url}/p/${project.split('/').map(encodeURIComponent).join('/')}` : box.dataset.url;
+    md.value = `[![Kairos](${box.dataset.url}/badge.svg${query})](${page})`;
+    document.getElementById('badgeimg').src = box.dataset.src + query;
   };
-  form.addEventListener('input', draw);
+  box.addEventListener('change', draw);
   md.addEventListener('focus', () => md.select());
   draw();
 })();

@@ -133,7 +133,6 @@ pub fn router(st: St) -> Router {
         .route("/settings/export", get(web::export::export))
         .route("/settings/delete", post(web::settings::delete))
         .route("/settings/tokens", post(web::settings::tokens))
-        .route("/settings/badge", post(web::settings::badge))
         .route("/admin", get(web::admin::page))
         .route("/admin/role", post(web::admin::role))
         .route("/admin/programs", post(web::admin::create_program))

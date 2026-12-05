@@ -1,1 +1,0 @@
-ALTER TABLE users ADD COLUMN badge_label TEXT NOT NULL DEFAULT 'kairos', ADD COLUMN badge_range TEXT NOT NULL DEFAULT 'all';
