@@ -168,7 +168,14 @@ impl FromRequestParts<St> for SignedIn {
 
 pub fn safe_next(next: Option<&str>) -> String {
     match next {
-        Some(n) if n.starts_with('/') && !n.starts_with("//") && !n.starts_with("/\\") && n.len() <= 512 => n.to_string(),
+        Some(n)
+            if n.starts_with('/')
+                && !n.starts_with("//")
+                && !n.contains(|c: char| c.is_control() || c == '\\')
+                && n.len() <= 512 =>
+        {
+            n.to_string()
+        }
         _ => "/me".to_string(),
     }
 }
@@ -301,4 +308,19 @@ pub async fn logout_all(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Fo
     let mut res = Redirect::to("/").into_response();
     clear_session(&st, &mut res)?;
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_stays_on_this_site() {
+        assert_eq!(safe_next(Some("/me?x=1")), "/me?x=1");
+        assert_eq!(safe_next(Some("/settings/devices")), "/settings/devices");
+        for bad in ["/\t/evil.example", "/\n/evil.example", "/\r/evil.example", "/a\tb", "/\\evil.example", "/a\\b", "//evil.example", "https://evil.example", "evil", "/\u{7f}"] {
+            assert_eq!(safe_next(Some(bad)), "/me", "{bad:?}");
+        }
+        assert_eq!(safe_next(None), "/me");
+    }
 }
