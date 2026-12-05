@@ -221,7 +221,6 @@ fn patch(t: &mut Turn, ts: f64, id: Option<&str>, changes: Option<&Value>, out: 
             Some("update") => text("unified_diff").map_or((0, 0), work::patch_counts),
             _ => continue,
         };
-        t.add_file(path);
         let path = text("move_path").filter(|m| !m.is_empty()).unwrap_or(path);
         work::edit(ts, t.cwd.as_deref(), &t.session, path, counts, out);
     }
@@ -784,18 +783,6 @@ mod tests {
 
         let moved = item(r#"{"id":"fc2","type":"FileChange","status":"completed","changes":{"/w/p/old.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-a\n+b\n","move_path":"/w/p/renamed.rs"}}}"#);
         assert_eq!(edits(&run(&[META, START, CTX, USER, &moved])), [("/w/p/renamed.rs".into(), 1, 1)]);
-    }
-
-    #[test]
-    fn files_a_patch_applied_are_files_changed() {
-        let b = event(&format!(r#"{{"type":"patch_apply_end","call_id":"c1","success":true,{CHANGES}}}"#));
-        let out = run(&[META, START, CTX, USER, TOOL, &b, FINAL, DONE]);
-        let Some(Kind::ReplyDone { files_changed, .. }) = out.last().map(|f| &f.kind) else { panic!("{out:?}") };
-        assert_eq!(*files_changed, 3);
-        let failed = event(&format!(r#"{{"type":"patch_apply_end","call_id":"c2","success":false,{CHANGES}}}"#));
-        let out = run(&[META, START, CTX, USER, TOOL, &failed, FINAL, DONE]);
-        let Some(Kind::ReplyDone { files_changed, .. }) = out.last().map(|f| &f.kind) else { panic!("{out:?}") };
-        assert_eq!(*files_changed, 0);
     }
 
     #[test]
