@@ -121,6 +121,21 @@ pub async fn run(cmd: Command) -> Result<()> {
     Ok(())
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 async fn serve() -> Result<()> {
     let config = Config::from_env()?;
     let pool = db::pool(&config.database_url)?;
@@ -134,9 +149,7 @@ async fn serve() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(bind, "listening");
     axum::serve(listener, router(st).into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
 }
