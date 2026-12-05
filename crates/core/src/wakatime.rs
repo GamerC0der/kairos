@@ -11,6 +11,7 @@ use crate::paths::API_PORT;
 
 const STATE: &str = "wakatime.json";
 const LOCK: &str = "wakatime.lock";
+const BACKUP: &str = "wakatime.cfg.before-kairos";
 const SECTION: &str = "settings";
 
 pub fn api_url() -> String {
@@ -122,7 +123,17 @@ pub fn connect_hackatime(data: &Path, path: &Path, key: &str) -> Result<()> {
         return save_state(data, &s);
     }
     let text = read(path)?.unwrap_or_default();
+    keep_original(data, &text)?;
     write(path, &set(&set(&text, "api_url", Some(HACKATIME_API_URL)), "api_key", Some(key)))
+}
+
+/// Copies the person's own config aside before Kairos first changes it, and never again. Held under [`lock`].
+fn keep_original(data: &Path, text: &str) -> Result<()> {
+    let backup = data.join(BACKUP);
+    if text.trim().is_empty() || backup.exists() || get(text, "api_url").as_deref().is_some_and(is_kairos) {
+        return Ok(());
+    }
+    write_private(&backup, text.as_bytes()).with_context(|| format!("writing {}", backup.display()))
 }
 
 /// What the person's own config does with agents' logs: `Some(false)` when it turns AI sync off, none without a config.
@@ -337,6 +348,7 @@ fn take_locked(data: &Path, path: &Path) -> Result<()> {
             repointed: None,
         },
     };
+    keep_original(data, current)?;
     save_state(data, &s)?;
     let text = set(&set(current, "api_url", Some(&api_url())), "api_key", Some(&s.key));
     write(path, &text)
@@ -961,5 +973,26 @@ mod tests {
         assert!(on_hackatime(&data, &cfg), "straight from the config when Kairos doesn't hold it");
         let direct = fs::read_to_string(&cfg).unwrap();
         assert_eq!((get(&direct, "api_url").as_deref(), get(&direct, "api_key").as_deref(), get(&direct, "exclude").as_deref()), (Some(HACKATIME_API_URL), Some(key), Some("x")));
+    }
+
+    #[test]
+    fn a_wakatime_key_is_kept_once_before_kairos_changes_the_config() {
+        let original = "[settings]\napi_url = https://wakatime.com/api/v1\napi_key = 99999999-8888-4777-8666-555555555555\n";
+        let key = "11111111-2222-4333-8444-555555555555";
+        let home = Home::new("backup-take");
+        let (data, cfg) = (home.0.join("data"), home.0.join(".wakatime.cfg"));
+        fs::write(&cfg, original).unwrap();
+        take(&data, &cfg).unwrap();
+        connect_hackatime(&data, &cfg, key).unwrap();
+        take(&data, &cfg).unwrap();
+        assert_eq!(fs::read_to_string(data.join(BACKUP)).unwrap(), original);
+
+        let home = Home::new("backup-connect");
+        let (data, cfg) = (home.0.join("data"), home.0.join(".wakatime.cfg"));
+        fs::write(&cfg, original).unwrap();
+        connect_hackatime(&data, &cfg, key).unwrap();
+        fs::write(&cfg, "[settings]\napi_key = changed\n").unwrap();
+        connect_hackatime(&data, &cfg, key).unwrap();
+        assert_eq!(fs::read_to_string(data.join(BACKUP)).unwrap(), original);
     }
 }
