@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::claude_history::History;
 use super::t3code::T3Code;
@@ -115,6 +115,32 @@ struct Turn {
 }
 
 impl Turn {
+    fn new(path: &Path) -> Turn {
+        Turn { folder: cowork_folder(path), started: started_name(path), sub: subagent(path), ..Turn::default() }
+    }
+
+    fn save(&self) -> Value {
+        json!({
+            "session": self.session, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "last_ts": self.last_ts,
+            "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "model": self.model,
+        })
+    }
+
+    fn load(path: &Path, v: &Value) -> Turn {
+        Turn {
+            session: v.get("session").and_then(Value::as_str).unwrap_or_default().to_string(),
+            cwd: v.get("cwd").and_then(Value::as_str).map(PathBuf::from),
+            armed: v.get("armed").and_then(Value::as_bool).unwrap_or(false),
+            open: true,
+            last_ts: v.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0),
+            reply_words: v.get("reply_words").and_then(Value::as_u64).unwrap_or(0) as usize,
+            tools: v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize,
+            files: v.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+            model: v.get("model").and_then(Value::as_str).map(str::to_string),
+            ..Turn::new(path)
+        }
+    }
+
     // A log's cwd follows the agent's `cd`, while the window it was typed in stays where it was started. Claude Code names
     // the log's folder after that start folder, so turns are filed there when the cwd is inside it.
     fn start(&self) -> Option<PathBuf> {
@@ -509,7 +535,7 @@ impl Source for Claude {
             }
             let turn = turns
                 .entry(path.to_path_buf())
-                .or_insert_with(|| Turn { folder: cowork_folder(path), started: started_name(path), sub: subagent(path), ..Turn::default() });
+                .or_insert_with(|| Turn::new(path));
             let id = e.get("uuid").and_then(Value::as_str);
             let from = out.len();
             feed(turn, &e, t3, &mut out);
@@ -531,6 +557,9 @@ impl Source for Claude {
         let mut state = self.tail.state();
         if let Some(m) = state.as_object_mut() {
             m.insert("seen".into(), json!(self.seen.order));
+            let open: Map<String, Value> =
+                self.turns.iter().filter(|(_, t)| t.open).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
+            m.insert("turns".into(), Value::Object(open));
         }
         state
     }
@@ -539,6 +568,11 @@ impl Source for Claude {
         self.tail.restore(state);
         for id in state.get("seen").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
             self.seen.add(id);
+        }
+        for (p, t) in state.get("turns").and_then(Value::as_object).into_iter().flatten() {
+            let path = PathBuf::from(p);
+            let turn = Turn::load(&path, t);
+            self.turns.insert(path, turn);
         }
     }
 }
@@ -732,6 +766,47 @@ mod tests {
         let mut text = std::fs::read_to_string(f).unwrap_or_default();
         lines.iter().for_each(|l| text.push_str(&format!("{l}\n")));
         std::fs::write(f, text).unwrap();
+    }
+
+    #[test]
+    fn a_turn_open_at_a_restart_goes_on_where_it_was() {
+        let lines = [P, TOOL, RES, TOOL, DONE];
+        let whole = {
+            let dir = std::env::temp_dir().join(format!("kairos-claude-restart-whole-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("-w-p")).unwrap();
+            let f = dir.join("-w-p/s1.jsonl");
+            std::fs::write(&f, "").unwrap();
+            let mut src = Claude::new(vec![dir.clone()]);
+            src.poll();
+            let tagged: Vec<String> = lines.iter().enumerate().map(|(i, l)| tag(l, &format!("u{i}"), "s1")).collect();
+            append(&f, &tagged);
+            let out = src.poll();
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        };
+        assert_eq!(names(&whole).len(), 3);
+        for cut in 1..lines.len() {
+            let dir = std::env::temp_dir().join(format!("kairos-claude-restart-{cut}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("-w-p")).unwrap();
+            let f = dir.join("-w-p/s1.jsonl");
+            std::fs::write(&f, "").unwrap();
+            let mut src = Claude::new(vec![dir.clone()]);
+            src.poll();
+            let tagged: Vec<String> = lines.iter().enumerate().map(|(i, l)| tag(l, &format!("u{i}"), "s1")).collect();
+            append(&f, &tagged[..cut]);
+            let mut out = src.poll();
+            let state = src.state();
+            let mut src = Claude::new(vec![dir.clone()]);
+            src.restore(&state);
+            append(&f, &tagged[cut..]);
+            out.extend(src.poll());
+            assert_eq!(names(&out), names(&whole), "cut after {cut}");
+            let Kind::ReplyDone { reply_words, tools, files_changed, .. } = &out.last().unwrap().kind else { panic!("{out:?}") };
+            assert_eq!((*reply_words, *tools, *files_changed), (4, 2, 1), "cut after {cut}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     // What Claude Code 2.1 writes: a session sent to the background goes on as a new session whose file starts with

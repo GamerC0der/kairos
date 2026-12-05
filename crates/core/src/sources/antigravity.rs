@@ -185,6 +185,42 @@ struct Conv {
 }
 
 impl Conv {
+    fn save(&self) -> Value {
+        json!({
+            "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "open": self.open, "last_ts": self.last_ts,
+            "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "turn_model": self.turn_model,
+            "pending": self.pending, "writes": self.writes, "commands": self.commands, "waiting": self.waiting,
+        })
+    }
+
+    // Not `known` yet: init() runs when its next line arrives and fills in the id and root.
+    fn load(v: &Value) -> Conv {
+        let strings = |k: &str| -> Vec<String> {
+            v.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+        };
+        Conv {
+            cwd: v.get("cwd").and_then(Value::as_str).map(PathBuf::from),
+            armed: v.get("armed").and_then(Value::as_bool).unwrap_or(false),
+            open: v.get("open").and_then(Value::as_bool).unwrap_or(false),
+            last_ts: v.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0),
+            reply_words: v.get("reply_words").and_then(Value::as_u64).unwrap_or(0) as usize,
+            tools: v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize,
+            files: strings("files").into_iter().collect(),
+            turn_model: v.get("turn_model").and_then(Value::as_str).map(str::to_string),
+            pending: v.get("pending").and_then(Value::as_array).cloned().unwrap_or_default(),
+            writes: v
+                .get("writes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|w| Some((w.get(0)?.as_str()?.to_string(), w.get(1).and_then(Value::as_u64).map(|n| n as u32))))
+                .collect(),
+            commands: strings("commands").into(),
+            waiting: strings("waiting").into_iter().collect(),
+            ..Conv::default()
+        }
+    }
+
     fn init(&mut self, path: &Path) {
         self.known = true;
         let mut up = path.ancestors();
@@ -522,6 +558,13 @@ impl Source for Antigravity {
             self.models.iter().map(|(p, m)| (p.to_string_lossy().into_owned(), json!(m))).collect();
         let mut state = self.tail.state();
         state["models"] = Value::Object(models);
+        let convs: Map<String, Value> = self
+            .convs
+            .iter()
+            .filter(|(_, c)| c.open || !c.pending.is_empty())
+            .map(|(p, c)| (p.to_string_lossy().into_owned(), c.save()))
+            .collect();
+        state["convs"] = Value::Object(convs);
         state
     }
 
@@ -531,6 +574,9 @@ impl Source for Antigravity {
             if let Some(m) = m.as_str() {
                 self.models.insert(PathBuf::from(p), m.to_string());
             }
+        }
+        for (p, c) in state.get("convs").and_then(Value::as_object).into_iter().flatten() {
+            self.convs.insert(PathBuf::from(p), Conv::load(c));
         }
     }
 }
@@ -671,6 +717,56 @@ mod tests {
         assert_eq!(names(&out), ["prompt"]);
         assert!(matches!(&out[0].kind, Kind::Prompt { words: 4, model: Some(m), .. } if m == "Gemini 3.8 Flash (High)"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_open_at_a_restart_goes_on_where_it_was() {
+        let lines = [USER, PLAN, VIEW, DONE];
+        let read = |name: &str, cut: usize| {
+            let dir = std::env::temp_dir().join(format!("kairos-agy-restart-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let root = dir.join("antigravity-cli");
+            let main = root.join("brain/c1").join(TRANSCRIPT);
+            write(&main, "");
+            write(&root.join("cache/last_conversations.json"), r#"{"/w/p":"c1"}"#);
+            let mut src = Antigravity::new(vec![root.clone()]);
+            assert!(src.poll().is_empty());
+            let text = |range: &[&str]| range.iter().map(|l| format!("{l}\n")).collect::<String>();
+            write(&main, &text(&lines[..cut]));
+            let mut out = src.poll();
+            let mut src2 = Antigravity::new(vec![root.clone()]);
+            src2.restore(&src.state());
+            write(&main, &text(&lines));
+            out.extend(src2.poll());
+            let _ = fs::remove_dir_all(&dir);
+            out
+        };
+        let whole = read("whole", lines.len());
+        assert_eq!(names(&whole), ["prompt", "agent_start", "reply_done"]);
+        for cut in 1..lines.len() {
+            let out = read(&cut.to_string(), cut);
+            assert_eq!(names(&out), names(&whole), "cut after {cut}");
+            let Kind::ReplyDone { reply_words, tools, files_changed, .. } = &out.last().unwrap().kind else { panic!("{out:?}") };
+            assert_eq!((*reply_words, *tools, *files_changed), (7, 2, 1), "cut after {cut}");
+        }
+    }
+
+    #[test]
+    fn a_saved_conversation_keeps_the_steps_still_waiting_to_settle() {
+        let c = Conv {
+            cwd: Some(PathBuf::from("/w/p")),
+            open: true,
+            tools: 2,
+            pending: vec![serde_json::from_str(PLAN).unwrap()],
+            writes: VecDeque::from([("/w/p/a.rs".to_string(), Some(3)), ("/w/p/b.rs".to_string(), None)]),
+            commands: VecDeque::from(["git commit".to_string()]),
+            waiting: BTreeSet::from(["s1".to_string()]),
+            ..Conv::default()
+        };
+        let back = Conv::load(&c.save());
+        assert_eq!((back.open, back.tools, back.cwd.as_deref()), (true, 2, Some(Path::new("/w/p"))));
+        assert_eq!(back.pending, c.pending);
+        assert_eq!((back.writes, back.commands, back.waiting), (c.writes, c.commands, c.waiting));
     }
 
     #[test]

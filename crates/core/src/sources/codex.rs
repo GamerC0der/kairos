@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use walkdir::WalkDir;
 
 use super::{string_words, uri_path, work, words, Found, Source, Tail};
@@ -60,6 +60,35 @@ struct Turn {
 const DONE_KEPT: usize = 256;
 
 impl Turn {
+    fn save(&self) -> Value {
+        json!({
+            "items": self.items, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "model": self.model, "armed": self.armed,
+            "last_ts": self.last_ts, "reply_words": self.reply_words, "tools": self.tools,
+            "files": self.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "done": self.done,
+        })
+    }
+
+    fn load(path: &Path, v: &Value) -> Turn {
+        let mut t = Turn::default();
+        t.head(path);
+        t.items = v.get("items").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(c) = v.get("cwd").and_then(Value::as_str) {
+            t.cwd = Some(PathBuf::from(c));
+        }
+        t.model = v.get("model").and_then(Value::as_str).map(str::to_string);
+        t.armed = v.get("armed").and_then(Value::as_bool).unwrap_or(false);
+        t.open = true;
+        t.last_ts = v.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0);
+        t.reply_words = v.get("reply_words").and_then(Value::as_u64).unwrap_or(0) as usize;
+        t.tools = v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let strings = |k: &str| -> Vec<String> {
+            v.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+        };
+        t.files = strings("files").into_iter().map(PathBuf::from).collect();
+        t.done = strings("done").into();
+        t
+    }
+
     fn fresh(&mut self, id: Option<&str>) -> bool {
         let Some(id) = id.filter(|i| !i.is_empty()) else { return true };
         if self.done.iter().any(|d| d == id) {
@@ -419,11 +448,19 @@ impl Source for Codex {
     fn state(&self) -> Value {
         let mut state = self.tail.state();
         state["read"] = json!(self.read);
+        let open: Map<String, Value> =
+            self.turns.iter().filter(|(_, t)| t.open).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
+        state["turns"] = Value::Object(open);
         state
     }
 
     fn restore(&mut self, state: &Value) {
         self.tail.restore(state);
+        for (p, t) in state.get("turns").and_then(Value::as_object).into_iter().flatten() {
+            let path = PathBuf::from(p);
+            let turn = Turn::load(&path, t);
+            self.turns.insert(path, turn);
+        }
         if let Some(read) = state.get("read").and_then(Value::as_object) {
             self.read.extend(read.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))));
             return;
@@ -673,6 +710,34 @@ mod tests {
         std::fs::write(&f, first_turn() + &second_turn("05")).unwrap();
         assert_eq!(names(&src.poll()), ["prompt", "agent_start"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_open_at_a_restart_goes_on_where_it_was() {
+        let lines = [META, START, CTX, USER, SAY, TOOL, EDIT, FINAL, DONE];
+        let read = |name: &str, cut: usize| {
+            let dir = rollouts(name);
+            let f = dir.join(ROLLOUT);
+            let mut src = Codex::new(vec![dir.join("sessions")]);
+            assert!(src.poll().is_empty());
+            let text = |range: &[&str]| range.iter().map(|l| format!("{l}\n")).collect::<String>();
+            std::fs::write(&f, text(&lines[..cut])).unwrap();
+            let mut out = src.poll();
+            let mut src2 = Codex::new(vec![dir.join("sessions")]);
+            src2.restore(&src.state());
+            std::fs::write(&f, text(&lines)).unwrap();
+            out.extend(src2.poll());
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        };
+        let whole = read("restart-whole", lines.len());
+        assert_eq!(names(&whole), ["prompt", "agent_start", "reply_done"]);
+        for cut in 2..lines.len() {
+            let out = read(&format!("restart-{cut}"), cut);
+            assert_eq!(names(&out), names(&whole), "cut after {cut}");
+            let Kind::ReplyDone { reply_words, tools, files_changed, .. } = &out.last().unwrap().kind else { panic!("{out:?}") };
+            assert_eq!((*reply_words, *tools, *files_changed), (7, 1, 1), "cut after {cut}");
+        }
     }
 
     fn item(item: &str) -> String {
