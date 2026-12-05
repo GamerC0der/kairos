@@ -189,7 +189,7 @@ impl Conv {
         json!({
             "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "open": self.open, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "turn_model": self.turn_model,
-            "pending": self.pending, "writes": self.writes, "commands": self.commands, "waiting": self.waiting,
+            "writes": self.writes, "waiting": self.waiting,
         })
     }
 
@@ -207,7 +207,6 @@ impl Conv {
             tools: v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize,
             files: strings("files").into_iter().collect(),
             turn_model: v.get("turn_model").and_then(Value::as_str).map(str::to_string),
-            pending: v.get("pending").and_then(Value::as_array).cloned().unwrap_or_default(),
             writes: v
                 .get("writes")
                 .and_then(Value::as_array)
@@ -215,7 +214,6 @@ impl Conv {
                 .flatten()
                 .filter_map(|w| Some((w.get(0)?.as_str()?.to_string(), w.get(1).and_then(Value::as_u64).map(|n| n as u32))))
                 .collect(),
-            commands: strings("commands").into(),
             waiting: strings("waiting").into_iter().collect(),
             ..Conv::default()
         }
@@ -561,7 +559,7 @@ impl Source for Antigravity {
         let convs: Map<String, Value> = self
             .convs
             .iter()
-            .filter(|(_, c)| c.open || !c.pending.is_empty())
+            .filter(|(_, c)| c.open)
             .map(|(p, c)| (p.to_string_lossy().into_owned(), c.save()))
             .collect();
         state["convs"] = Value::Object(convs);
@@ -752,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_conversation_keeps_the_steps_still_waiting_to_settle() {
+    fn a_saved_conversation_keeps_its_turn_but_none_of_its_text() {
         let c = Conv {
             cwd: Some(PathBuf::from("/w/p")),
             open: true,
@@ -765,8 +763,8 @@ mod tests {
         };
         let back = Conv::load(&c.save());
         assert_eq!((back.open, back.tools, back.cwd.as_deref()), (true, 2, Some(Path::new("/w/p"))));
-        assert_eq!(back.pending, c.pending);
-        assert_eq!((back.writes, back.commands, back.waiting), (c.writes, c.commands, c.waiting));
+        assert!(back.pending.is_empty() && back.commands.is_empty());
+        assert_eq!((back.writes, back.waiting), (c.writes, c.waiting));
     }
 
     #[test]
