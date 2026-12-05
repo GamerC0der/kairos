@@ -77,7 +77,7 @@ async fn serve(path: PathBuf, file: &str, cache: &'static str) -> Res<Response> 
     if !meta.is_file() {
         return Err(not_found());
     }
-    let body = Body::from_stream(ReaderStream::new(f));
+    let body = Body::from_stream(ReaderStream::with_capacity(f, 64 << 10));
     let headers = [
         (header::CONTENT_TYPE, HeaderValue::from_static(content_type(file))),
         (header::CACHE_CONTROL, HeaderValue::from_static(cache)),

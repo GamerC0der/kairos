@@ -84,7 +84,6 @@ fn accepted(hours: Vec<HourIn>, now: i64) -> HashMap<Key, Counts> {
     out
 }
 
-/// Whole hours per device. A resend keeps the larger count, so a harness that cleaned up its old logs never shrinks them.
 /// Checks the token and the rate limit before the body is read.
 pub struct Uploader(device::Device);
 
@@ -98,6 +97,7 @@ impl FromRequestParts<St> for Uploader {
     }
 }
 
+/// Whole hours per device. A resend keeps the larger count, so a harness that cleaned up its old logs never shrinks them.
 pub async fn upload(State(st): State<St>, Uploader(dev): Uploader, Json(up): Json<Upload>) -> Res<Json<Value>> {
     if up.hours.len() > MAX_ROWS {
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "at most 2000 hours per request"));
