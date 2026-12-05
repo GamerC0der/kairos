@@ -2,11 +2,13 @@
 
 use std::path::{Path as FsPath, PathBuf};
 
+use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use kairos_core::account::DEFAULT_SERVER;
 use kairos_core::update::{plain_name, MANIFEST, SIGNATURE, SUMS};
+use tokio_util::io::ReaderStream;
 
 use crate::util::{err, AppError, Res};
 use crate::St;
@@ -70,11 +72,18 @@ fn root(app: &St) -> Res<PathBuf> {
 }
 
 async fn serve(path: PathBuf, file: &str, cache: &'static str) -> Res<Response> {
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
-        .await
-        .map_err(|e| anyhow::anyhow!(e))?
-        .map_err(|_| not_found())?;
-    Ok(([(header::CONTENT_TYPE, content_type(file)), (header::CACHE_CONTROL, cache)], bytes).into_response())
+    let f = tokio::fs::File::open(path).await.map_err(|_| not_found())?;
+    let meta = f.metadata().await.map_err(|_| not_found())?;
+    if !meta.is_file() {
+        return Err(not_found());
+    }
+    let body = Body::from_stream(ReaderStream::new(f));
+    let headers = [
+        (header::CONTENT_TYPE, HeaderValue::from_static(content_type(file))),
+        (header::CACHE_CONTROL, HeaderValue::from_static(cache)),
+        (header::CONTENT_LENGTH, HeaderValue::from(meta.len())),
+    ];
+    Ok((headers, body).into_response())
 }
 
 pub async fn latest(State(app): State<St>, Path(file): Path<String>) -> Res<Response> {
@@ -164,6 +173,22 @@ mod tests {
         assert_eq!(content_type("manifest.json.sig"), TEXT);
         assert_eq!(content_type("SHA256SUMS"), TEXT);
         assert_eq!(content_type("kairos"), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn files_are_streamed_with_their_length() {
+        use http_body_util::BodyExt;
+        let root = temp("serve");
+        let path = root.join("1.2.0/linux-x86_64/kairosd");
+        std::fs::write(&path, vec![7u8; 200_000]).unwrap();
+        let res = serve(path, "kairosd", IMMUTABLE).await.unwrap();
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(res.headers()[header::CACHE_CONTROL], IMMUTABLE);
+        assert_eq!(res.headers()[header::CONTENT_LENGTH], "200000");
+        assert_eq!(res.into_body().collect().await.unwrap().to_bytes().len(), 200_000);
+        assert!(serve(root.join("1.2.0"), "kairosd", IMMUTABLE).await.is_err());
+        assert!(serve(root.join("missing"), "kairosd", IMMUTABLE).await.is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1396,6 +1396,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-postgres",
+ "tokio-util",
  "tower",
  "tracing",
  "tracing-subscriber",

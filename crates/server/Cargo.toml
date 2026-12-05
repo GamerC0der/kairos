@@ -20,7 +20,7 @@ chrono = { version = "=0.4.45", default-features = false, features = ["std", "cl
 chrono-tz = "=0.10.4"
 anyhow = "=1.0.104"
 blake3 = "=1.8.7"
-tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "form", "tokio", "matched-path"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chrono-0_4"] }
 deadpool-postgres = "0.14"
@@ -31,6 +31,7 @@ askama = "=0.16.1"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] }
 ring = "=0.17.14"
+tokio-util = { version = "0.7", features = ["io"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 
 [dev-dependencies]
