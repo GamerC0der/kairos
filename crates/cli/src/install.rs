@@ -1029,6 +1029,7 @@ pub fn uninstall(args: &[String]) -> Result<()> {
     if let Err(e) = onpath::remove(&dir) {
         println!("Could not take Kairos off your PATH ({e:#}).");
     }
+    crate::editors::remove_added();
     kairos_core::sources::amp::remove_plugin();
     match crate::wakatime::release() {
         Ok(Some(line)) => println!("{line}"),

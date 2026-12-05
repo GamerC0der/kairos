@@ -58,7 +58,7 @@ const JETBRAINS: [JetBrains; 10] = [
     JetBrains { name: "Rider", codes: &["Rider"], cli: "rider" },
 ];
 
-/// A plugin Kairos added.
+/// A plugin Kairos added, so uninstall can take out exactly that.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Added {
@@ -88,6 +88,29 @@ pub fn add_missing() {
             Ok(()) => println!("Added Hackatime's plugin to {}. It starts the next time you open it.", m.name),
             Err(e) => println!("Could not add Hackatime's plugin to {}: {e:#}", m.name),
         }
+    }
+}
+
+/// Takes out the plugins Kairos added and nothing else.
+pub fn remove_added() {
+    let data = paths::data_dir();
+    for a in load(&data) {
+        let editor = match &a {
+            Added::Extension { editor, .. } | Added::Folder { editor, .. } => editor,
+        };
+        if take_out(&a) {
+            println!("Took Hackatime's plugin out of {editor}.");
+        } else {
+            println!("Could not take Hackatime's plugin out of {editor}. Remove it in the editor's plugin settings if you don't want it.");
+        }
+    }
+    let _ = fs::remove_file(data.join(ADDED));
+}
+
+fn take_out(added: &Added) -> bool {
+    match added {
+        Added::Extension { cli, id, .. } => !cli.exists() || code(cli, &["--uninstall-extension", id], CHANGE_WAIT).is_some(),
+        Added::Folder { path, .. } => !path.exists() || fs::remove_dir_all(path).is_ok(),
     }
 }
 
@@ -419,7 +442,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn added_plugins_are_recorded_once() {
+    fn added_plugins_are_recorded_once_and_taken_out_again() {
         let t = Temp::new("added");
         let data = t.0.join("data");
         let log = t.0.join("log");
@@ -433,6 +456,9 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         record(&data, Added::Folder { editor: "PyCharm".into(), path: folder.clone() }).unwrap();
         assert_eq!(load(&data), vec![a, Added::Folder { editor: "PyCharm".into(), path: folder.clone() }]);
-        assert_eq!(fs::read_to_string(&log).unwrap(), format!("--install-extension {EXTENSION}\n"));
+
+        assert!(load(&data).iter().all(take_out));
+        assert_eq!(fs::read_to_string(&log).unwrap(), format!("--install-extension {EXTENSION}\n--uninstall-extension {EXTENSION}\n"));
+        assert!(!folder.exists());
     }
 }
