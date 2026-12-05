@@ -1,5 +1,6 @@
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{FromRequestParts, Query, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -12,6 +13,18 @@ use crate::St;
 #[derive(Deserialize)]
 pub struct KeyQ {
     api_key: Option<String>,
+}
+
+/// Checks the editor key and the rate limit before the body is read.
+pub struct Editor(i64);
+
+impl FromRequestParts<St> for Editor {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, st: &St) -> Result<Self, Self::Rejection> {
+        let Query(q) = Query::<KeyQ>::from_request_parts(parts, st).await.map_err(IntoResponse::into_response)?;
+        user_id(st, &parts.headers, &q).await.map(Editor).map_err(IntoResponse::into_response)
+    }
 }
 
 async fn user_id(st: &St, h: &HeaderMap, q: &KeyQ) -> Res<i64> {
@@ -54,8 +67,7 @@ fn parse(body: &Bytes) -> Res<Value> {
     serde_json::from_slice(body).map_err(|_| err(StatusCode::BAD_REQUEST, "invalid json"))
 }
 
-pub async fn one(State(st): State<St>, h: HeaderMap, Query(q): Query<KeyQ>, body: Bytes) -> Res<Response> {
-    let uid = user_id(&st, &h, &q).await?;
+pub async fn one(State(st): State<St>, h: HeaderMap, Editor(uid): Editor, body: Bytes) -> Res<Response> {
     let v = parse(&body)?;
     let beats = match v {
         Value::Array(a) => a,
@@ -67,8 +79,7 @@ pub async fn one(State(st): State<St>, h: HeaderMap, Query(q): Query<KeyQ>, body
     Ok((StatusCode::from_u16(code).unwrap_or(StatusCode::CREATED), Json(body)).into_response())
 }
 
-pub async fn bulk(State(st): State<St>, h: HeaderMap, Query(q): Query<KeyQ>, body: Bytes) -> Res<Response> {
-    let uid = user_id(&st, &h, &q).await?;
+pub async fn bulk(State(st): State<St>, h: HeaderMap, Editor(uid): Editor, body: Bytes) -> Res<Response> {
     let v = parse(&body)?;
     let beats = match v {
         Value::Array(a) => a,

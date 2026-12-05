@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::{DateTime, Days, NaiveDate, Utc};
@@ -13,7 +14,7 @@ use crate::api::device;
 use crate::credit::day_start;
 use crate::limits::{self, Bucket};
 use crate::prices::{self, Counts, Price};
-use crate::util::{err, now, Res};
+use crate::util::{err, now, AppError, Res};
 use crate::web::pages::{tool_name, DayBar};
 use crate::St;
 
@@ -84,9 +85,20 @@ fn accepted(hours: Vec<HourIn>, now: i64) -> HashMap<Key, Counts> {
 }
 
 /// Whole hours per device. A resend keeps the larger count, so a harness that cleaned up its old logs never shrinks them.
-pub async fn upload(State(st): State<St>, h: HeaderMap, Json(up): Json<Upload>) -> Res<Json<Value>> {
-    let dev = device::auth(&st, &h).await?;
-    limits::check(&st, Bucket::Events, &format!("tokens:{}", dev.token_hash))?;
+/// Checks the token and the rate limit before the body is read.
+pub struct Uploader(device::Device);
+
+impl FromRequestParts<St> for Uploader {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &St) -> Result<Self, Self::Rejection> {
+        let dev = device::auth(st, &parts.headers).await?;
+        limits::check(st, Bucket::Events, &format!("tokens:{}", dev.token_hash))?;
+        Ok(Uploader(dev))
+    }
+}
+
+pub async fn upload(State(st): State<St>, Uploader(dev): Uploader, Json(up): Json<Upload>) -> Res<Json<Value>> {
     if up.hours.len() > MAX_ROWS {
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "at most 2000 hours per request"));
     }

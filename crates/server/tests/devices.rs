@@ -210,6 +210,23 @@ async fn revoked_devices_get_401() {
     app.finish().await;
 }
 
+#[tokio::test]
+async fn bodies_are_not_read_before_the_token_is_checked() {
+    let app = TestApp::new().await;
+    let junk = "x".repeat(1 << 20);
+    for path in ["/api/v1/events", "/api/v1/tokens", "/api/v1/users/current/heartbeats", "/api/hackatime/v1/users/current/heartbeats.bulk"] {
+        for auth in [None, Some("Bearer kd_not_a_token")] {
+            let mut b = axum::http::Request::post(path).header(header::CONTENT_TYPE, "application/json");
+            if let Some(a) = auth {
+                b = b.header(header::AUTHORIZATION, a);
+            }
+            let res = app.send(b.body(axum::body::Body::from(junk.clone())).unwrap()).await;
+            assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{path} {auth:?}: {}", res.body);
+        }
+    }
+    app.finish().await;
+}
+
 async fn me(app: &TestApp, token: &str) -> common::Resp {
     app.api(Method::GET, "/api/v1/device/me", None, Some(token)).await
 }

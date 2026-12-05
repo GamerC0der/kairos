@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -18,7 +19,7 @@ use crate::limits::{self, Bucket};
 use crate::live;
 use crate::networks;
 use crate::receipts;
-use crate::util::{err, hash, now, Res};
+use crate::util::{err, hash, now, AppError, Res};
 use crate::St;
 
 const MAX_BATCH: usize = 5000;
@@ -94,9 +95,20 @@ pub fn repo_url(project: &str) -> Option<String> {
 /// the server work through that much history again, so a device gets to do it only a few times (`Bucket::Rewind`).
 const REWIND_SECS: f64 = 16.0 * 86_400.0;
 
-pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Json(up): Json<Upload>) -> Res<Response> {
-    let dev = device::auth(&st, &h).await?;
-    limits::check(&st, Bucket::Events, &dev.token_hash)?;
+/// Checks the token and the rate limit before the body is read.
+pub struct Uploader(pub device::Device);
+
+impl FromRequestParts<St> for Uploader {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &St) -> Result<Self, Self::Rejection> {
+        let dev = device::auth(st, &parts.headers).await?;
+        limits::check(st, Bucket::Events, &dev.token_hash)?;
+        Ok(Uploader(dev))
+    }
+}
+
+pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploader(dev): Uploader, Json(up): Json<Upload>) -> Res<Response> {
     if up.events.len() > MAX_BATCH {
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "at most 5000 events per request"));
     }
