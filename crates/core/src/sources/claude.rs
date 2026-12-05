@@ -668,6 +668,25 @@ mod tests {
     }
 
     #[test]
+    fn what_the_vs_code_panel_adds_to_a_prompt_counts_for_nothing() {
+        let line = |blocks: &str| {
+            format!(r#"{{"type":"user","sessionId":"s1","cwd":"/w/p","timestamp":"2026-11-19T10:00:00Z","message":{{"role":"user","content":[{blocks}]}}}}"#)
+        };
+        let typed = r#"{"type":"text","text":"please fix the failing parser test now"}"#;
+        let opened = r#"{"type":"text","text":"<ide_opened_file>The user opened the file /w/p/src/a.rs in the IDE. This may or may not be related to the current task.</ide_opened_file>"}"#;
+        let selected = r#"{"type":"text","text":"<ide_selection>The user selected the lines 3 to 5 from /w/p/src/a.rs:\nfn a() {\n}\n\nThis may or may not be related to the current task.</ide_selection>"}"#;
+        let get = |l: &str| match &run(&[l])[0].kind {
+            Kind::Prompt { words, shape, text_hash, .. } => (*words, shape.clone(), text_hash.clone()),
+            k => panic!("{k:?}"),
+        };
+        let plain = get(&line(typed));
+        assert_eq!(plain.0, 7);
+        assert_eq!(get(&line(&format!("{typed},{opened}"))), plain);
+        assert_eq!(get(&line(&format!("{typed},{selected}"))), plain);
+        assert_eq!(get(&line(&format!("{opened},{typed},{selected}"))), plain);
+    }
+
+    #[test]
     fn a_paste_counts_without_the_tags_claude_code_puts_around_it() {
         let text = r#"this is the log, can you look? \n\n<pasted_content id=\"05e3\">\n$ python hello.py\nhello kairos\n</pasted_content id=\"05e3\">\n"#;
         let out = run(&[&P.replace("please fix the failing parser test now", text)]);

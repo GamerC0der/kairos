@@ -276,18 +276,23 @@ fn classify(e: &Value) -> Kind {
     Kind::Prompt(text.to_string())
 }
 
+/// Drops what a harness adds to a prompt: reminders, and the file or selection Claude Code's VS Code panel attaches.
 pub(crate) fn strip_reminders(s: &str) -> String {
-    const OPEN: &str = "<system-reminder>";
-    const CLOSE: &str = "</system-reminder>";
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find(OPEN) {
-        let after = &rest[i + OPEN.len()..];
-        let Some(j) = after.find(CLOSE) else { break };
-        out.push_str(&rest[..i]);
-        rest = &after[j + CLOSE.len()..];
+    const TAGS: [&str; 3] = ["system-reminder", "ide_opened_file", "ide_selection"];
+    let mut out = s.to_string();
+    for tag in TAGS {
+        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+        let mut kept = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(&open) {
+            let after = &rest[i + open.len()..];
+            let Some(j) = after.find(&close) else { break };
+            kept.push_str(&rest[..i]);
+            rest = &after[j + close.len()..];
+        }
+        kept.push_str(rest);
+        out = kept;
     }
-    out.push_str(rest);
     out
 }
 
