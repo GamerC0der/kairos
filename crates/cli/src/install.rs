@@ -60,21 +60,33 @@ fn place(from: &Path, to: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
     }
+    let swapped = swap_in(&tmp, to, |a, b| fs::rename(a, b), Duration::from_millis(200));
+    let _ = fs::remove_file(&tmp);
+    swapped.with_context(|| format!("writing {}", to.display()))
+}
+
+/// Moves `tmp` over `to`. A file that is in use can't be replaced but can be renamed, so `to` goes aside to `.old` once;
+/// if `tmp` never gets there, `to` is put back.
+fn swap_in(tmp: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> std::io::Result<()>, pause: Duration) -> std::io::Result<()> {
+    let old = to.with_extension("old");
+    let mut aside = false;
     let mut last = None;
     for _ in 0..10 {
-        match fs::rename(&tmp, to) {
+        match rename(tmp, to) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let old = to.with_extension("old");
-                let _ = fs::remove_file(&old);
-                let _ = fs::rename(to, &old);
+                if !aside {
+                    aside = rename(to, &old).is_ok();
+                }
                 last = Some(e);
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(pause);
             }
         }
     }
-    let _ = fs::remove_file(&tmp);
-    Err(last.unwrap()).with_context(|| format!("writing {}", to.display()))
+    if aside && !to.exists() {
+        let _ = rename(&old, to);
+    }
+    Err(last.unwrap())
 }
 
 fn remove(path: &Path) -> bool {
@@ -1056,6 +1068,25 @@ pub fn uninstall(args: &[String]) -> Result<()> {
 mod tests {
     use super::gen::*;
     use std::path::Path;
+
+    #[test]
+    fn a_failed_swap_keeps_the_installed_file() {
+        let dir = std::env::temp_dir().join(format!("kairos-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tmp, to) = (dir.join("kairosd.new"), dir.join("kairosd"));
+        std::fs::write(&tmp, "new").unwrap();
+        std::fs::write(&to, "installed").unwrap();
+        fn rename(from: &Path, target: &Path) -> std::io::Result<()> {
+            if from.extension().is_some_and(|e| e == "new") {
+                return Err(std::io::Error::other("in use"));
+            }
+            std::fs::rename(from, target)
+        }
+        assert!(super::swap_in(&tmp, &to, rename, std::time::Duration::ZERO).is_err());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "installed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn systemd_unit_restarts_on_failure_and_exit_75() {
