@@ -991,8 +991,8 @@ mod tests {
         assert!(again.poll().is_empty());
         std::fs::write(&f, format!("{p}\n{}\n", p.replace("10:00:00", "10:05:00"))).unwrap();
         let out = again.poll();
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].cwd.as_deref(), Some(Path::new("/w/picked")));
+        assert_eq!(names(&out).iter().map(|n| n.0).collect::<Vec<_>>(), ["reply_done", "prompt"], "the first prompt's turn was still open");
+        assert!(out.iter().all(|f| f.cwd.as_deref() == Some(Path::new("/w/picked"))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
